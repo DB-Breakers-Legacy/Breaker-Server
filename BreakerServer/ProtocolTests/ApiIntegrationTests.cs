@@ -283,11 +283,25 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         Assert.Equal(first[5], Convert.ToHexString(keys.Mac).ToLowerInvariant());
     }
 
-    private async Task<string[]> ReadMatchingHandout()
+    [Fact]
+    public async Task MatchingHandout_BindsTheKeysToTheCallersToken()
     {
+        // Review I3: the UDP listener rejects game messages claiming a user other than the one the keys went to.
+        var token = await Authenticate(UserId, UserId);
+        var bound = await ReadMatchingHandout(token);
+        var unbound = await ReadMatchingHandout();
+
+        var registry = _factory.Services.GetRequiredService<BreakerServer.Services.SessionKeyRegistry>();
+        Assert.Equal(token, registry.BoundUser(bound[2]));
+        Assert.Null(registry.BoundUser(unbound[2]));
+    }
+
+    private async Task<string[]> ReadMatchingHandout(string? token = null)
+    {
+        var metadata = token is null ? new Dictionary<string, object?>() : new Dictionary<string, object?> { ["userId"] = token };
         using var response = await Post(
             "/dbtb-prd/LALALALALA/025348/api/battle/get_diarkis_matching_server_info",
-            new object?[] { new Dictionary<string, object?>(), Array.Empty<object?>() });
+            new object?[] { metadata, Array.Empty<object?>() });
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
         var body = ObjectTree.List(await ReadResponse(response));
@@ -317,20 +331,22 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     [Fact]
     public async Task ConnectionHandoutRequiresAssembledBattleBinding()
     {
+        // The authenticated player queues under its login token, as the live client does (CSMS header userId).
+        var token = await Authenticate(UserId, UserId);
         var coordinator = _factory.Services.GetRequiredService<BreakerServer.Services.MatchmakingCoordinator>();
         for (var index = 1; index <= 8; index++)
         {
-            var userId = index == 1 ? UserId.ToString() : $"10000000000000000{index}";
+            var userId = index == 1 ? token : $"10000000000000000{index}";
             var created = coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
                 userId, 3, 12000, "025348", "{\"gameRule\":0}", false));
-            var roomId = System.Text.Json.JsonDocument.Parse(created[1].Data)
+            var roomId = System.Text.Json.JsonDocument.Parse(created[0].Data)
                 .RootElement.GetProperty("roomId").GetString()!;
             coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
                 userId, 3, 12017, "025348",
                 System.Text.Json.JsonSerializer.Serialize(new { roomId }), false));
         }
+        Assert.True(coordinator.HasConnectionRoom(token));
 
-        var token = await Authenticate(UserId, UserId);
         using var response = await Post(
             "/dbtb-prd/LALALALALA/025348/api/battle/get_connection_server_info",
             AuthenticatedBody(token));
@@ -364,10 +380,10 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         var coordinator = _factory.Services.GetRequiredService<BreakerServer.Services.MatchmakingCoordinator>();
         for (var index = 1; index <= 8; index++)
         {
-            var userId = index == 1 ? UserId.ToString() : $"10000000000000000{index}";
+            var userId = index == 1 ? token : $"10000000000000000{index}";
             var created = coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
                 userId, 3, 12000, "025348", "{\"gameRule\":0}", false));
-            var roomId = System.Text.Json.JsonDocument.Parse(created[1].Data)
+            var roomId = System.Text.Json.JsonDocument.Parse(created[0].Data)
                 .RootElement.GetProperty("roomId").GetString()!;
             coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
                 userId, 3, 12017, "025348",
@@ -393,11 +409,63 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
 
         using var result = await Post("/dbtb-prd/LALALALALA/025348/api/battle/result", AuthenticatedBody(token));
         Assert.Equal(HttpStatusCode.OK, result.StatusCode);
-        Assert.Throws<InvalidDataException>(() => coordinator.GetConnectionBinding(UserId.ToString()));
+        Assert.Throws<InvalidDataException>(() => coordinator.GetConnectionBinding(token));
 
         var requeue = coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
-            UserId.ToString(), 3, 12000, "025348", "{\"gameRule\":0}", false));
+            token, 3, 12000, "025348", "{\"gameRule\":0}", false));
         Assert.Equal(13000U, requeue.Last().SubId);
+    }
+
+    // Live clients queue under their login token (CSMS header userId, also the userId in role lists) and send
+    // the same token as the HTTP userId. The battle API must reach the coordinator under that token, for the
+    // calling account only (C0). Own fixture: MatchSize 2, and no players left over from other tests.
+    [Fact]
+    public async Task BattleStartAndResult_UseTheQueueIdentity()
+    {
+        using var factory = new TwoPlayerMatchApiFactory();
+        using var client = factory.CreateClient();
+        var coordinator = factory.Services.GetRequiredService<BreakerServer.Services.MatchmakingCoordinator>();
+        var tokenA = await Authenticate(76561198000000301, 76561198000000301, client);
+        var tokenB = await Authenticate(76561198000000302, 76561198000000302, client);
+        QueueCasual(coordinator, tokenA);
+        QueueCasual(coordinator, tokenB);
+        Assert.True(coordinator.HasConnectionRoom(tokenA));
+        Assert.True(coordinator.HasConnectionRoom(tokenB));
+
+        using var started = await Post(
+            "/dbtb-prd/LALALALALA/025348/api/battle/start",
+            new object?[]
+            {
+                new Dictionary<string, object?> { ["userId"] = tokenA },
+                new object?[] { 0, new object?[] { "leader" } }
+            },
+            client);
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        Assert.True(coordinator.HasActiveBattle(tokenA));
+        Assert.False(coordinator.HasActiveBattle(tokenB));
+
+        using var result = await Post(
+            "/dbtb-prd/LALALALALA/025348/api/battle/result", AuthenticatedBody(tokenA), client);
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.False(coordinator.HasActiveBattle(tokenA));
+        Assert.False(coordinator.HasConnectionRoom(tokenA));
+    }
+
+    // 12000 (create a party room) then 12017 (begin matchmaking), as the client sends them.
+    private static void QueueCasual(BreakerServer.Services.MatchmakingCoordinator coordinator, string userId)
+    {
+        var created = coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
+            userId, 3, 12000, "025348", "{\"gameRule\":0}", false));
+        var roomId = System.Text.Json.JsonDocument.Parse(created[0].Data)
+            .RootElement.GetProperty("roomId").GetString()!;
+        coordinator.Handle(new BreakerServer.Protocol.Diarkis.CsmsPacket(
+            userId, 3, 12017, "025348", System.Text.Json.JsonSerializer.Serialize(new { roomId }), false));
+    }
+
+    private sealed class TwoPlayerMatchApiFactory : BreakerApiFactory
+    {
+        protected override IEnumerable<KeyValuePair<string, string?>> ExtraSettings() =>
+            [new("Breaker:MatchSize", "2")];
     }
 
     [Fact]
@@ -440,6 +508,29 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
 
         var registry = factory.Services.GetRequiredService<BreakerServer.Services.SessionKeyRegistry>();
         Assert.True(registry.TryGet(ObjectTree.Text(server[2]), out _));
+    }
+
+    [Theory]
+    [InlineData("Breaker:MatchSize", "0")]
+    [InlineData("Breaker:MatchSize", "9")]
+    [InlineData("Breaker:MinHumans", "9")]
+    [InlineData("Breaker:FillAfterSeconds", "-1")]
+    [InlineData("Breaker:FillAfterSeconds", "Infinity")]
+    [InlineData("Breaker:FillAfterSeconds", "86401")]
+    public void InvalidMatchSettingsFailAtStartup(string key, string value)
+    {
+        using var factory = new InvalidSettingApiFactory(key, value);
+
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+            if (e.Message.Contains("Breaker:MatchSize must be 1-8", StringComparison.Ordinal))
+                return;
+        Assert.Fail($"No validation message in: {ex}");
+    }
+
+    private sealed class InvalidSettingApiFactory(string key, string value) : BreakerApiFactory
+    {
+        protected override IEnumerable<KeyValuePair<string, string?>> ExtraSettings() => [new(key, value)];
     }
 
     private sealed class FixedDiarkisKeysApiFactory : BreakerApiFactory
@@ -503,9 +594,9 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         Assert.Equal(50, ObjectTree.Int64(part1[2]));
     }
 
-    private async Task<string> Authenticate(long numericId, long ticketUserId)
+    private async Task<string> Authenticate(long numericId, long ticketUserId, HttpClient? client = null)
     {
-        using var response = await Post("/025348/api/user/auth", AuthBody(numericId, ticketUserId));
+        using var response = await Post("/025348/api/user/auth", AuthBody(numericId, ticketUserId), client);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = ObjectTree.List(await ReadResponse(response));
         var result = ObjectTree.List(body[1]);
@@ -513,14 +604,14 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         return ObjectTree.Text(ObjectTree.List(result[1], 1)[0]);
     }
 
-    private Task<HttpResponseMessage> Post(string path, object? body) =>
-        PostBytes(path, MessagePackSerializer.Serialize(body, MessagePackHttp.Options));
+    private Task<HttpResponseMessage> Post(string path, object? body, HttpClient? client = null) =>
+        PostBytes(path, MessagePackSerializer.Serialize(body, MessagePackHttp.Options), client);
 
-    private async Task<HttpResponseMessage> PostBytes(string path, byte[] bytes)
+    private async Task<HttpResponseMessage> PostBytes(string path, byte[] bytes, HttpClient? client = null)
     {
         using var content = new ByteArrayContent(bytes);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-messagepack");
-        return await _client.PostAsync(path, content);
+        return await (client ?? _client).PostAsync(path, content);
     }
 
     private static async Task<object?> ReadResponse(HttpResponseMessage response) =>

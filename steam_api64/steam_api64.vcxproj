@@ -462,6 +462,7 @@
     <ClCompile Include="OnlineCheckBypass.cpp" />
     <ClCompile Include="PracticeBots.cpp" />
     <ClCompile Include="LobbyMap.cpp" />
+    <ClCompile Include="SessionTrace.cpp" />
     <ClCompile Include="RaiderSupers.cpp" />
     <ClCompile Include="AreaDestroyStack.cpp" />
     <ClCompile Include="Auth\SteamAuth.cpp" />

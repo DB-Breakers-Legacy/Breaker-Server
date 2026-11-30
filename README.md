@@ -87,9 +87,22 @@ bot works. Logs: the server window, and `bin\BreakersRevived\Logs\BreakersRevive
 
 What works today: both players connect to one server, log in, reach the lobby and play practice. Casual
 matchmaking fills the room with bots by default, so each player gets their own match. Real-player
-matchmaking exists but **waits for 8 real players** before a match starts; turn it on before starting the
+matchmaking exists and by default **waits for 8 real players** before a match starts (see the settings below); turn it on before starting the
 server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Playing a match with just two
-real players is milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist.
+real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
+Players mode reaches "match found" with test clients; playing a full match with real clients still needs milestones C and E.
+
+Settings for players mode (environment variable form `Breaker__<Name>`, or `appsettings.json`), checked at start-up:
+
+| Setting | Meaning | Default | Valid |
+|---|---|---|---|
+| `MatchSize` | Slots per match | 8 | 1-8 |
+| `MinHumans` | Humans to wait for before bots may fill the match | 1 | 1-`MatchSize` |
+| `FillWithBots` | Fill empty slots with bots (server-side bot members are not yet checked against the real client (B5); host-only bots are milestone D) | `false` | `true`, `false` |
+| `FillAfterSeconds` | How long the oldest queued player waits for more humans before the fill | 30 | 0-86400 |
+
+A match forms as soon as `MatchSize` humans are queued. With `FillWithBots` on, it also forms once at least
+`MinHumans` are queued and the oldest has waited `FillAfterSeconds`; bots take the remaining slots.
 
 1. Both PCs join the same tailnet. Each player runs `tailscale ip -4` and shares the `100.x` address.
 2. Firewall, recommended, in an elevated (Run as Administrator) PowerShell. Host:

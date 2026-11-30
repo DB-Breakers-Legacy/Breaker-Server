@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BreakerServer.Protocol.Diarkis;
+using Microsoft.Extensions.Logging;
 
 namespace BreakerServer.Services;
 
@@ -13,71 +15,134 @@ public sealed record OutgoingRoomCommand(
     byte[] Plaintext,
     bool Reliable = true);
 
-public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking)
+/// <summary>
+/// Players-mode connection rooms (22xxx on the session listener). The humans of one match group
+/// (<see cref="MatchmakingCoordinator.FindConnectionGroup"/>) attach with 22000 (host) or 22001 to one room, keyed
+/// by the group's connection room id. Each gets {status, diarkisRoomId = "&lt;battleRoomId&gt;-conn"}; when the
+/// last human has attached, the host gets 22100 {roomMemberList}, and each non-host gets it once the host's SDP has
+/// reached it as 22104 (see <see cref="Attach"/>). A member's 22004 SDP goes to every other member as 22104
+/// {userId, sdpData}, unchanged. 22002 is the member's end-of-match report (it stays in the room);
+/// 22005 lists every member who attached with isBattleFinished. Any other 22000-22099 id gets {status:0}. Requests other
+/// than attach find the room by membership: the live client closes its matching session after battle/start, which
+/// drops the player from matchmaking. A member leaves with RoomLeave (cmd 102), when its last session-listener
+/// session closes (<see cref="RemoveMember"/>) or when it attaches to another room, so a user is in at most one room;
+/// the last member out removes the room. Lock order: this coordinator's lock, then the matchmaking coordinator's,
+/// never the reverse.
+/// </summary>
+public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking, ILogger<ConnectionRoomCoordinator>? logger = null)
 {
     private sealed class Member(string userId, ushort platform)
     {
         public string UserId { get; } = userId;
         public ushort Platform { get; } = platform;
         public string SdpData { get; set; } = "{}";
-        public string? PublicAddress { get; set; }
-        public string? LanAddress { get; set; }
-        public byte[] MemberId { get; set; } = new byte[16];
+        /// <summary>The "ip:port" the session listener put in this member's heartbeat reply: the client's own address
+        /// as it knows it. Null until a heartbeat was seen.</summary>
+        public string? ServerSeenAddress { get; set; }
+        /// <summary>The client's local addresses, from its first heartbeat.</summary>
+        public IReadOnlyList<string> LocalAddresses { get; set; } = [];
         public int P2PCompleted { get; set; }
+        /// <summary>The member sent 22002 (end-of-match report). A member who left the room is no longer a Member;
+        /// 22005 lists it as finished (see <see cref="Room.Attached"/>).</summary>
+        public bool BattleFinished { get; set; }
     }
 
-    private sealed class Room(string connectionRoomId)
+    private sealed class Room(string connectionRoomId, string battleRoomId, IReadOnlyList<string> humans)
     {
         public string ConnectionRoomId { get; } = connectionRoomId;
+        public string BattleRoomId { get; } = battleRoomId;
+        /// <summary>The match's humans when the room was created, in group order (the 22100 list).</summary>
+        public IReadOnlyList<string> Humans { get; } = humans;
+        /// <summary>The synthetic mesh room id (cmd 101 reply, Nov-08 code); not the id the client is told.</summary>
         public string DiarkisRoomId { get; } = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N")[..20];
+        /// <summary>The members in the room now, in attach order.</summary>
         public List<Member> Members { get; } = [];
+        /// <summary>Every user who ever attached, in first-attach order (the 22005 list; one who left counts as finished).</summary>
+        public List<string> Attached { get; } = [];
+        /// <summary>Every human had attached (22100 went to the host, or to everyone in a room without a host).</summary>
+        public bool AllJoined { get; set; }
+        /// <summary>The member that attached with 22000 (the host); null when everyone attached with 22001.</summary>
+        public string? HostUserId { get; set; }
+        /// <summary>The host's latest 22004 sdpData; null until the host sent one. Kept when the host leaves.</summary>
+        public string? HostSdp { get; set; }
+        /// <summary>The 48 bytes of every 127 push in this room (AES key, IV, HMAC key for the players' direct
+        /// packets): random, made on the first 127 and reused. The server never uses them itself.</summary>
+        public byte[]? P2PKeys { get; set; }
     }
 
     private readonly object _sync = new();
     private readonly Dictionary<string, Room> _rooms = new(StringComparer.Ordinal);
-    private int _serial;
+
+    public int RoomCount
+    {
+        get
+        {
+            lock (_sync)
+                return _rooms.Count;
+        }
+    }
+
+    /// <summary>Members summed over all rooms.</summary>
+    public int MemberCount
+    {
+        get
+        {
+            lock (_sync)
+                return _rooms.Values.Sum(room => room.Members.Count);
+        }
+    }
+
+    /// <summary>True when this coordinator serves the user's 22xxx: the user is in a formed match group or
+    /// already in a connection room.</summary>
+    public bool Owns(string? userId)
+    {
+        if (userId is null)
+            return false;
+        lock (_sync)
+            return matchmaking.FindConnectionGroup(userId) is not null || FindRoomOf(userId) is not null;
+    }
 
     public IReadOnlyList<OutgoingCsms> Handle(CsmsPacket request)
     {
         lock (_sync)
         {
-            var binding = matchmaking.GetConnectionBinding(request.UserId);
-            var room = _rooms.GetValueOrDefault(binding.ConnectionRoomId);
-            if (room is null)
-            {
-                room = new Room(binding.ConnectionRoomId);
-                _rooms.Add(room.ConnectionRoomId, room);
-            }
-
-            var member = room.Members.FirstOrDefault(x => x.UserId == request.UserId);
-            if (member is null)
-            {
-                member = new Member(request.UserId, request.Platform);
-                room.Members.Add(member);
-            }
-
-            using var data = JsonDocument.Parse(request.Data);
-            if (data.RootElement.TryGetProperty("sdpData", out _))
-                member.SdpData = StringProperty(data.RootElement, "sdpData");
-
             return request.SubId switch
             {
-                22000 => Attach(room, member, 23000, includeGuid: false),
-                22001 => Attach(room, member, 23001, includeGuid: true),
-                22004 => Attach(room, member, 23004, includeGuid: false),
-                22002 => Leave(room, member),
+                // The 22000 sender is the host: non-hosts (22001) get 22100 only after the host's SDP.
+                22000 => Attach(request, 23000),
+                22001 => Attach(request, 23001),
+                22004 => UpdateSdp(request),
+                22002 => ReportBattleFinish(request),
+                22005 => CheckBattleFinish(request),
+                // Every 22000-22099 request gets a reply (e.g. 22003 ReportAFK).
+                >= 22000 and <= 22099 => Unhandled(request),
                 _ => throw new InvalidDataException($"Unsupported connection-room sub-ID {request.SubId}.")
             };
         }
     }
 
-    public void SetEndpoints(string userId, string? publicAddress, string? lanAddress)
+    /// <summary>Stores the member's addresses from its heartbeats (session listener): the "ip:port" the server put
+    /// in its heartbeat reply and the client's local addresses. No-op for a user in no room; a null server-seen
+    /// address keeps the stored one.</summary>
+    public void SetEndpoints(string userId, string? serverSeenAddress, IReadOnlyList<string> localAddresses)
+    {
+        lock (_sync)
+        {
+            if (FindRoomOf(userId) is not { } room)
+                return;
+            var member = room.Members.First(x => x.UserId == userId);
+            member.ServerSeenAddress = serverSeenAddress ?? member.ServerSeenAddress;
+            member.LocalAddresses = localAddresses;
+        }
+    }
+
+    /// <summary>The member's stored addresses (see <see cref="SetEndpoints"/>).</summary>
+    public (string? ServerSeenAddress, IReadOnlyList<string> LocalAddresses) Endpoints(string userId)
     {
         lock (_sync)
         {
             var member = FindMember(userId);
-            member.PublicAddress = publicAddress;
-            member.LanAddress = lanAddress;
+            return (member.ServerSeenAddress, member.LocalAddresses);
         }
     }
 
@@ -93,7 +158,19 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
         if (userId is null)
             return false;
         lock (_sync)
-            return _rooms.Values.Any(room => room.Members.Any(member => member.UserId == userId));
+            return FindRoomOf(userId) is not null;
+    }
+
+    /// <summary>The user leaves its connection room (the session listener calls this when the user's last session
+    /// there closes, FIN or idle timeout). Later 22005 of the others list it as finished; the room goes when it is
+    /// empty. Nothing is sent, and matchmaking is not touched. No-op for a user in no room.</summary>
+    public void RemoveMember(string userId)
+    {
+        lock (_sync)
+        {
+            if (FindRoomOf(userId) is { } room)
+                Leave(room, room.Members.First(x => x.UserId == userId), "session closed");
+        }
     }
 
     public IReadOnlyList<OutgoingRoomCommand> HandleRoomCommand(
@@ -107,10 +184,15 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
             {
                 11 => MemberList(room),
                 101 => [Reply(member, 101, 1, RoomGuidResponse(room))],
-                102 => Detach(room, member, envelope.Body),
-                103 => RegisterMemberId(room, member, envelope.Body),
-                115 => [Reply(member, 115, 1, "OK"u8.ToArray())],
-                127 => [Reply(member, 127, 0, [0])],
+                // RoomLeave (live: version 1, sent twice at match end, "room id + user id" then "user id"; the body
+                // is not parsed): the bots-mode answer (status 1, empty; unanswered, the client stayed on "now
+                // loading", 2026-11-11) and the member leaves. Nothing goes to the others. The second 102 comes
+                // from a non-member and gets the service's bots-mode answer.
+                102 => RoomLeave(room, member),
+                103 => Broadcast(room, member, envelope.Body),
+                // RoomRegister: the bots-mode answer (version 1, status 1, empty), live-accepted.
+                115 => [new OutgoingRoomCommand(member.UserId, 115, 1, 1, [])],
+                127 => StartP2PSync(room, member),
                 19 => RelayProfile(room, member, envelope.Body, command: 19),
                 24 => RelayProfile(room, member, envelope.Body, command: 24),
                 104 => RelayMessage(room, member, envelope.Body),
@@ -120,40 +202,206 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
         }
     }
 
-    private IReadOnlyList<OutgoingCsms> Attach(Room room, Member member, uint responseId, bool includeGuid)
+    // 22000 / 22001: join the match's room (created on the first attach). Every member is told the same
+    // diarkisRoomId. The 22000 sender is the host. 22100 goes to the host once the last human attached, and to a
+    // non-host once the last human attached AND the host's SDP is known, right after that SDP as 22104 (E0, live
+    // runs 20261130-095711 / -103307: a non-host given 22100 before the host's SDP left with 320001612). A non-host
+    // that attaches after the host's 22004 gets the stored host SDP as 22104 with its reply. A member that attaches
+    // again after all-joined gets the same again. In a room with no 22000 attacher, 22100 goes to every member on the
+    // last attach (the old behaviour). No 22101 here.
+    private IReadOnlyList<OutgoingCsms> Attach(CsmsPacket request, uint responseId)
     {
+        Room room;
+        if (matchmaking.FindConnectionGroup(request.UserId) is { } group)
+        {
+            if (!_rooms.TryGetValue(group.ConnectionRoomId, out room!))
+            {
+                room = new Room(group.ConnectionRoomId, group.BattleRoomId, group.HumanUserIds);
+                _rooms.Add(room.ConnectionRoomId, room);
+            }
+        }
+        else
+        {
+            // Matchmaking forgot the player (matching session closed after battle/start): keep its room.
+            room = FindRoomOf(request.UserId)
+                ?? throw new InvalidDataException("The user has no match group and no connection room.");
+        }
+
+        var requested = ConnectionRoomIdOf(request.Data);
+        if (requested != room.BattleRoomId && requested != room.ConnectionRoomId)
+            logger?.LogWarning("Connection room {ConnectionRoomId}: {SubId} from {User} names connectionRoomId {Requested}; using the match's room",
+                room.ConnectionRoomId, request.SubId, Short(request.UserId), requested ?? "(none)");
+
+        // A user is in at most one room: attaching to a new match's room (requeue) leaves the old one.
+        if (FindRoomOf(request.UserId) is { } previous && previous != room)
+            Leave(previous, previous.Members.First(x => x.UserId == request.UserId), "attached to another room");
+
+        var member = room.Members.FirstOrDefault(x => x.UserId == request.UserId);
+        if (member is null)
+        {
+            member = new Member(request.UserId, request.Platform);
+            room.Members.Add(member);
+            if (!room.Attached.Contains(request.UserId))
+                room.Attached.Add(request.UserId);
+        }
+        if (responseId == 23000)
+            room.HostUserId ??= request.UserId;
+
         var output = new List<OutgoingCsms>
         {
-            Response(member, responseId, includeGuid
-                ? (object)new { status = 0, diarkisRoomId = room.DiarkisRoomId }
-                : new { status = 0 })
+            Response(member, responseId, new { status = 0, diarkisRoomId = $"{room.BattleRoomId}-conn" })
         };
-        if (responseId == 23001)
-            output.Add(Push(member, 22100, new { status = 0, roomMemberList = room.Members.Select(x => new { userId = x.UserId }).ToArray() }));
-        output.Add(Push(member, 22104, new { userId = member.UserId, sdpData = member.SdpData }));
-        output.Add(Push(member, 22101, new { connectionRoomId = room.ConnectionRoomId }));
+        if (room.HostSdp is not null && !IsHost(room, member))
+            output.Add(HostSdpPush(room, member));
+        if (room.AllJoined)
+        {
+            if (Released(room, member))
+                output.Add(AllJoined(room, member));
+        }
+        else if (room.Humans.All(human => room.Members.Any(x => x.UserId == human)))
+        {
+            room.AllJoined = true;
+            output.AddRange(room.Members.Where(target => Released(room, target)).Select(target => AllJoined(room, target)));
+        }
+
+        logger?.LogInformation("Connection room {ConnectionRoomId}: {User} attached ({Attached}/{Humans}){AllJoined}",
+            room.ConnectionRoomId, Short(request.UserId), room.Members.Count, room.Humans.Count,
+            !room.AllJoined ? string.Empty
+            : room.HostUserId is not null && room.HostSdp is null ? ", all joined (non-hosts wait for the host's SDP)"
+            : ", all joined");
         return output;
     }
 
-    private IReadOnlyList<OutgoingCsms> Leave(Room room, Member member)
+    private static bool IsHost(Room room, Member member) => member.UserId == room.HostUserId;
+
+    // After all-joined, 22100 may go to this member: the host, anyone in a room without a host, or a non-host once
+    // the host's SDP is known.
+    private static bool Released(Room room, Member target) =>
+        room.HostUserId is null || IsHost(room, target) || room.HostSdp is not null;
+
+    private static OutgoingCsms HostSdpPush(Room room, Member target) =>
+        Push(target, 22104, new { userId = room.HostUserId, sdpData = room.HostSdp });
+
+    // 22100 BattleRoomAllJoined: the match's humans, in group order, with no status key (live shape).
+    private static OutgoingCsms AllJoined(Room room, Member target) =>
+        Push(target, 22100, new { roomMemberList = room.Humans.Select(userId => new { userId }).ToArray() });
+
+    // 22004 {connectionRoomId, sdpData}: store the member's SDP as the exact string (the live one has duplicate
+    // pf_uid keys; never parse or re-serialize it), reply 23004 {status:0}, then push 22104 {userId, sdpData} to
+    // every other member in room order (shape from the Nov-08 synthetic coordinator). pf_uid / p2p_uid are the
+    // client's own, forwarded unchanged. A body without sdpData gets the reply and no push. The host's SDP is kept
+    // for later joiners, and its first one after all-joined adds 22100 after each non-host's 22104 (see Attach).
+    private IReadOnlyList<OutgoingCsms> UpdateSdp(CsmsPacket request)
     {
-        room.Members.Remove(member);
-        var output = new List<OutgoingCsms> { Response(member, 23002, new { status = 0 }) };
-        foreach (var target in room.Members)
+        var room = FindRoomOf(request.UserId);
+        if (room is null)
         {
-            output.Add(Push(target, 22105, new
-            {
-                connectionRoomId = room.ConnectionRoomId,
-                roomOwnerUserId = room.Members[0].UserId,
-                roomMemberList = room.Members.Select(x => new { userId = x.UserId }).ToArray(),
-                total = room.Members.Count,
-                serial = ++_serial
-            }));
+            logger?.LogWarning("Connection room: 22004 from {User}, who is in no room; answering status 0", Short(request.UserId));
+            return [Plain(request, 23004, new { status = 0 })];
         }
-        if (room.Members.Count == 0)
-            _rooms.Remove(room.ConnectionRoomId);
+
+        var member = room.Members.First(x => x.UserId == request.UserId);
+        var output = new List<OutgoingCsms> { Response(member, 23004, new { status = 0 }) };
+        using var data = JsonDocument.Parse(request.Data);
+        if (data.RootElement.ValueKind != JsonValueKind.Object || !data.RootElement.TryGetProperty("sdpData", out _))
+        {
+            logger?.LogWarning("Connection room {ConnectionRoomId}: 22004 from {User} has no sdpData; nothing forwarded",
+                room.ConnectionRoomId, Short(request.UserId));
+            return output;
+        }
+
+        member.SdpData = StringProperty(data.RootElement, "sdpData");
+        // The host's first SDP after all-joined releases the non-hosts: each gets its 22104 and then its 22100.
+        // A non-host's SDP releases nothing.
+        var releases = IsHost(room, member) && room.HostSdp is null && room.AllJoined;
+        if (IsHost(room, member))
+            room.HostSdp = member.SdpData;
+        foreach (var target in room.Members.Where(x => x.UserId != member.UserId))
+        {
+            output.Add(Push(target, 22104, new { userId = member.UserId, sdpData = member.SdpData }));
+            if (releases)
+                output.Add(AllJoined(room, target));
+        }
+        logger?.LogInformation("Connection room {ConnectionRoomId}: SDP from {User} forwarded to {Count} member(s){Released}",
+            room.ConnectionRoomId, Short(request.UserId), room.Members.Count - 1,
+            releases ? ", all joined released to the non-hosts" : string.Empty);
         return output;
     }
+
+    // 22002 ProtocolRequestCasualReportBattleFinish (sub_14077F710: roomId + a list of {userId, holePunchingState,
+    // rttAtConnectionCheck, rttAtBattleEnd}, "usertList" in the SDK header). The list's JSON key is unproven, so the
+    // body is logged (Debug: it holds tokens) and never parsed. The member is marked finished and stays in the room;
+    // no 22105. Its order against battle/result is unknown; neither depends on the other.
+    private IReadOnlyList<OutgoingCsms> ReportBattleFinish(CsmsPacket request)
+    {
+        var room = FindRoomOf(request.UserId);
+        if (room is null)
+        {
+            logger?.LogWarning("Connection room: 22002 from {User}, who is in no room; answering status 0", Short(request.UserId));
+            return [Plain(request, 23002, new { status = 0 })];
+        }
+
+        var member = room.Members.First(x => x.UserId == request.UserId);
+        member.BattleFinished = true;
+        logger?.LogInformation("Connection room {ConnectionRoomId}: {User} reported battle finish ({Finished}/{Members})",
+            room.ConnectionRoomId, Short(request.UserId), room.Members.Count(x => x.BattleFinished), room.Members.Count);
+        logger?.LogDebug("Connection room {ConnectionRoomId}: 22002 body {Data}", room.ConnectionRoomId, request.Data);
+        return [Response(member, 23002, new { status = 0 })];
+    }
+
+    // 22005 CheckBattleFinish: the body is ignored. 23005 {status:0, userList:[{userId, isBattleFinished}]}, one entry
+    // per user who attached, in first-attach order (shape from the bots-mode answer the client accepted live). A user
+    // who left the room is finished.
+    private IReadOnlyList<OutgoingCsms> CheckBattleFinish(CsmsPacket request)
+    {
+        var room = FindRoomOf(request.UserId);
+        if (room is null)
+        {
+            logger?.LogWarning("Connection room: 22005 from {User}, who is in no room; answering an empty list", Short(request.UserId));
+            return [Plain(request, 23005, new { status = 0, userList = Array.Empty<object>() })];
+        }
+
+        var member = room.Members.First(x => x.UserId == request.UserId);
+        return [Response(member, 23005, new
+        {
+            status = 0,
+            userList = room.Attached.Select(userId => new
+            {
+                userId,
+                isBattleFinished = room.Members.FirstOrDefault(x => x.UserId == userId)?.BattleFinished ?? true
+            }).ToArray()
+        })];
+    }
+
+    private IReadOnlyList<OutgoingCsms> Unhandled(CsmsPacket request)
+    {
+        logger?.LogWarning("Connection room: unhandled request {Id} from {User}; answering status 0",
+            request.SubId, Short(request.UserId));
+        return [Plain(request, request.SubId + 1000, new { status = 0 })];
+    }
+
+    private Room? FindRoomOf(string userId) =>
+        _rooms.Values.FirstOrDefault(room => room.Members.Any(member => member.UserId == userId));
+
+    private static string? ConnectionRoomIdOf(string json)
+    {
+        try
+        {
+            using var data = JsonDocument.Parse(json);
+            return data.RootElement.ValueKind == JsonValueKind.Object &&
+                   data.RootElement.TryGetProperty("connectionRoomId", out var value) &&
+                   value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // The login token is a credential: logs keep its first 8 characters.
+    private static string Short(string userId) => userId.Length <= 8 ? userId : userId[..8];
 
     private IReadOnlyList<OutgoingRoomCommand> MemberList(Room room)
     {
@@ -163,32 +411,50 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
         return room.Members.Select(x => Reply(x, 11, 1, payload.ToArray())).ToArray();
     }
 
-    private IReadOnlyList<OutgoingRoomCommand> Detach(Room room, Member member, byte[] plaintext)
+    private IReadOnlyList<OutgoingRoomCommand> RoomLeave(Room room, Member member)
     {
-        if (plaintext.Length != 70 || Encoding.ASCII.GetString(plaintext, 52, 18) != member.UserId)
-            throw new InvalidDataException("Invalid room detach payload.");
-        room.Members.Remove(member);
-        var output = new List<OutgoingRoomCommand> { Reply(member, 102, 1, "OK"u8.ToArray()) };
-        foreach (var target in room.Members)
-        {
-            output.Add(new OutgoingRoomCommand(target.UserId, 102, 0, 0xFF, UidRecord(member.UserId)));
-            output.Add(new OutgoingRoomCommand(target.UserId, 14, 0, 0xFF, UidRecord(member.UserId)));
-        }
-        if (room.Members.Count == 0)
-            _rooms.Remove(room.ConnectionRoomId);
-        return output;
+        Leave(room, member, "RoomLeave");
+        return [new OutgoingRoomCommand(member.UserId, 102, 1, 1, [])];
     }
 
-    private IReadOnlyList<OutgoingRoomCommand> RegisterMemberId(Room room, Member member, byte[] plaintext)
+    // The member leaves the room (RoomLeave, its last session closed, or it attached to another room). It stays in
+    // room.Attached, so the others' 22005 list it as finished. No notice to the others (ruling: no live evidence of
+    // one, and they are leaving too). The last member out removes the room.
+    private void Leave(Room room, Member member, string reason)
     {
-        if (plaintext.Length != 69 || plaintext[0] != 1)
-            throw new InvalidDataException("Invalid member-ID registration.");
-        member.MemberId = plaintext.AsSpan(53, 16).ToArray();
-        var output = room.Members.Select(target =>
-            new OutgoingRoomCommand(target.UserId, 103, 0, 0xFF,
-                DiarkisPacketFactory.Combine(U32(17), member.MemberId, [0x70]))).ToList();
-        output.Add(new OutgoingRoomCommand(member.UserId, 127, 0, 0xFF, BuildMesh(room)));
-        return output;
+        room.Members.Remove(member);
+        if (room.Members.Count == 0)
+            _rooms.Remove(room.ConnectionRoomId);
+        logger?.LogInformation("Connection room {ConnectionRoomId}: {User} left ({Reason}), {Members} remain{Removed}",
+            room.ConnectionRoomId, Short(member.UserId), reason, room.Members.Count,
+            room.Members.Count == 0 ? ", room removed" : string.Empty);
+    }
+
+    // 103 RoomBroadcast (client sub_140D892E0; name table FUN_140da1470): [reliable: 1 byte][room id ASCII, no length
+    // prefix][message]. No response (the client's response table has no 103). Every OTHER member gets the 103 push
+    // (sub_140D8A250): a bytes list with one item = the message, version 1, status 0xFF, the sender's reliable flag.
+    // Whether the official server also echoed the broadcast to its sender is unknown (decomp notes), so it gets none.
+    private IReadOnlyList<OutgoingRoomCommand> Broadcast(Room room, Member member, byte[] plaintext)
+    {
+        var (reliable, offset) = ReadRoomPrefix(room, plaintext, "Room broadcast");
+        var message = plaintext.AsSpan(offset).ToArray();
+        var payload = DiarkisPacketFactory.Combine(U32(message.Length), message);
+        return room.Members.Where(x => x != member)
+            .Select(x => new OutgoingRoomCommand(x.UserId, 103, RoomPushVersion, 0xFF, payload, reliable)).ToArray();
+    }
+
+    // The front of a room command body sent with a room id (103, 104): byte 0 = reliable, then the room id as ASCII
+    // with no length prefix: the live "<battleRoomId>-conn" (the 23000 diarkisRoomId) or the legacy 52-character
+    // DiarkisRoomId. Returns the reliable flag and the offset after the room id.
+    private static (bool Reliable, int Offset) ReadRoomPrefix(Room room, byte[] plaintext, string what)
+    {
+        if (plaintext.Length < 1)
+            throw new InvalidDataException($"Invalid {what.ToLowerInvariant()}.");
+        var roomId = new[] { $"{room.BattleRoomId}-conn", room.DiarkisRoomId }
+            .Select(Encoding.ASCII.GetBytes)
+            .FirstOrDefault(id => plaintext.AsSpan(1).StartsWith(id))
+            ?? throw new InvalidDataException($"{what} names an unknown room id.");
+        return (plaintext[0] != 0, 1 + roomId.Length);
     }
 
     private IReadOnlyList<OutgoingRoomCommand> RelayProfile(Room room, Member member, byte[] plaintext, ushort command)
@@ -216,23 +482,34 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
             DiarkisPacketFactory.Combine([0x12], plaintext.AsSpan(80, 24).ToArray()), Reliable: false)];
     }
 
+    // Session-room cmd 104 (room message): byte 0 = reliable; the room id as ASCII with no length prefix (live:
+    // "<battleRoomId>-conn", the 23000 diarkisRoomId, run 20261130-104027; the synthetic tests use the 52-character
+    // DiarkisRoomId); a 4-byte BE recipient-block length; the recipients, each a 4-byte BE length + user id; then the
+    // message. Each named recipient gets 104 {U32(len) + message} with the sender's reliable flag.
+    // Room pushes (103 broadcast, 104 message, 127 P2P sync) must carry version 1: the client's room push dispatcher
+    // (FUN_140d8d800) switches on the command only for version 1, and those handlers have no other caller, so a
+    // version-0 push is ACKed by the transport and then dropped (rea in breakers-re, 2026-11-30).
+    private const byte RoomPushVersion = 1;
+
     private IReadOnlyList<OutgoingRoomCommand> RelayMessage(Room room, Member member, byte[] plaintext)
     {
-        if (plaintext.Length < 73)
+        var (reliable, offset) = ReadRoomPrefix(room, plaintext, "Room message");
+        if (plaintext.Length < offset + 4)
             throw new InvalidDataException("Invalid room message.");
-        var reliable = plaintext[0] != 0;
-        var blockLength = BinaryPrimitives.ReadUInt32BigEndian(plaintext.AsSpan(53, 4));
-        var offset = 57;
-        if (blockLength > int.MaxValue || offset + (int)blockLength > plaintext.Length)
+        var blockLength = BinaryPrimitives.ReadUInt32BigEndian(plaintext.AsSpan(offset, 4));
+        offset += 4;
+        if (blockLength > int.MaxValue || offset + (long)blockLength > plaintext.Length)
             throw new InvalidDataException("Invalid room-message recipient block.");
 
         var recipients = new List<Member>();
         var blockEnd = offset + (int)blockLength;
         while (offset < blockEnd)
         {
+            if (offset + 4 > blockEnd)
+                throw new InvalidDataException("Invalid room-message recipient length.");
             var length = BinaryPrimitives.ReadUInt32BigEndian(plaintext.AsSpan(offset, 4));
             offset += 4;
-            if (length > int.MaxValue || offset + (int)length > blockEnd)
+            if (length > int.MaxValue || (long)offset + length > blockEnd)
                 throw new InvalidDataException("Invalid room-message recipient length.");
             recipients.Add(RequireMember(room, Encoding.ASCII.GetString(plaintext, offset, (int)length)));
             offset += (int)length;
@@ -243,7 +520,7 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
             throw new InvalidDataException("Room message has no sender ID.");
         var payload = DiarkisPacketFactory.Combine(U32(message.Length), message);
         return recipients.Select(x => new OutgoingRoomCommand(
-            x.UserId, 104, 0, 0xFF, payload, reliable)).ToArray();
+            x.UserId, 104, RoomPushVersion, 0xFF, payload, reliable)).ToArray();
     }
 
     private static IReadOnlyList<OutgoingRoomCommand> P2PComplete(Member member)
@@ -252,24 +529,45 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
         return [];
     }
 
-    private byte[] BuildMesh(Room room)
+    // 127 RoomStartP2PSync (client sub_140D998D0; body = 1 byte linkedClients, always 0 in this game). No response:
+    // ANY response makes the client raise its P2P-sync event as "no success, no peers" (sub_140D947F0). Instead every
+    // member, the sender included, gets the 127 push (sub_140D93F40), each time any member sends 127. Payload = a
+    // bytes list with ONE item: 16-byte AES key, 16-byte IV, 16-byte HMAC key (random, one set per room: everyone must
+    // get the same 48 bytes), then a text list of pairs per member: its user id (the 32-character login token, the
+    // client's own user id and its sdpData p2p_uid), then Base64 of a text list whose first entry is the member's
+    // server-seen "ip:port" (the text of its heartbeat reply, by which each client skips itself) and then its local
+    // addresses. A member with no server-seen address yet is left out (warning). Breakers decomp
+    // scripts/network/diarkis_room_commands.md, "The 0x7F push".
+    private IReadOnlyList<OutgoingRoomCommand> StartP2PSync(Room room, Member sender)
     {
-        var records = room.Members.SelectMany(member =>
+        room.P2PKeys ??= RandomNumberGenerator.GetBytes(48);
+        var listed = room.Members.Where(x => x.ServerSeenAddress is not null).ToArray();
+        if (listed.Length < room.Members.Count)
+            logger?.LogWarning("Connection room {ConnectionRoomId}: 127 push leaves out {Users} (no heartbeat address yet)",
+                room.ConnectionRoomId, string.Join(", ", room.Members.Where(x => x.ServerSeenAddress is null).Select(x => Short(x.UserId))));
+
+        var pairs = listed.SelectMany(x =>
         {
-            var publicEndpoint = Endpoint(member.PublicAddress ?? "127.0.0.1:0");
-            var lanEndpoint = Endpoint(member.LanAddress ?? member.PublicAddress ?? "127.0.0.1:0");
-            var blob = DiarkisPacketFactory.Combine(publicEndpoint, lanEndpoint);
-            var base64 = Encoding.ASCII.GetBytes(Convert.ToBase64String(blob));
-            return DiarkisPacketFactory.Combine(U32(18), Uid(member.UserId), U32(base64.Length), base64);
+            // Only the server-seen address. Live (run 20261130-140543) the host also tried the peer's local NAT
+            // address 192.168.42.3 from this list; the DLL blocked the send (outside allowed_networks) and the session
+            // failed. Local addresses are not reachable between VMs (or players) anyway.
+            var addresses = TextList([x.ServerSeenAddress!]);
+            return TextList([x.UserId, Convert.ToBase64String(addresses)]);
         }).ToArray();
-        return DiarkisPacketFactory.Combine(U32(48 + records.Length), new byte[48], records);
+        var item = DiarkisPacketFactory.Combine(room.P2PKeys, pairs);
+        var payload = DiarkisPacketFactory.Combine(U32(item.Length), item);
+        logger?.LogInformation("Connection room {ConnectionRoomId}: 127 from {User}: P2P sync push ({Listed} address list(s)) to {Members} member(s)",
+            room.ConnectionRoomId, Short(sender.UserId), listed.Length, room.Members.Count);
+        return room.Members.Select(x => new OutgoingRoomCommand(x.UserId, 127, RoomPushVersion, 0xFF, payload)).ToArray();
     }
 
-    private static byte[] Endpoint(string address)
-    {
-        var bytes = Encoding.ASCII.GetBytes(address);
-        return DiarkisPacketFactory.Combine(U32(bytes.Length), bytes);
-    }
+    // A Diarkis text list: each item a 4-byte BE length + ASCII, one after another.
+    private static byte[] TextList(IEnumerable<string> items) =>
+        items.SelectMany(text =>
+        {
+            var bytes = Encoding.ASCII.GetBytes(text);
+            return DiarkisPacketFactory.Combine(U32(bytes.Length), bytes);
+        }).ToArray();
 
     private static byte[] RoomGuidResponse(Room room) =>
         DiarkisPacketFactory.Combine(new byte[4], Uid(room.DiarkisRoomId));
@@ -286,6 +584,10 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
     private static OutgoingCsms Response(Member member, uint subId, object data) =>
         new(member.UserId, member.Platform, subId, JsonSerializer.Serialize(data), Push: false);
 
+    // A reply addressed from the request itself (sender in no room, or an id the room does not handle).
+    private static OutgoingCsms Plain(CsmsPacket request, uint subId, object data) =>
+        new(request.UserId, request.Platform, subId, JsonSerializer.Serialize(data), Push: false);
+
     private static OutgoingCsms Push(Member member, uint subId, object data) =>
         new(member.UserId, member.Platform, subId, JsonSerializer.Serialize(data), Push: true);
 
@@ -294,8 +596,7 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
 
     private (Room Room, Member Member) RequireRoomMember(string userId)
     {
-        var room = _rooms.Values.FirstOrDefault(x => x.Members.Any(member => member.UserId == userId))
-            ?? throw new InvalidDataException("Missing room ID");
+        var room = FindRoomOf(userId) ?? throw new InvalidDataException("Missing room ID");
         return (room, room.Members.First(x => x.UserId == userId));
     }
 

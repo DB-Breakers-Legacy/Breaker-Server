@@ -1,5 +1,6 @@
 using MessagePack;
 using BreakerServer.Configuration;
+using BreakerServer.Infrastructure;
 using BreakerServer.Protocol.Diarkis;
 using BreakerServer.Protocol.Game;
 using System.Text.Json;
@@ -19,15 +20,17 @@ namespace BreakerServer.Network;
 /// Two listeners run: the matching listener (UdpPort, handed out by battle/get_diarkis_matching_server_info)
 /// and the session listener (UdpSessionPort, handed out by battle/get_connection_server_info). The session
 /// listener is the Python "probe" listener: it does not push server addresses after bootstrap and answers
-/// command 0x55F0 with a 0x0002 redirect.
+/// a command 0x55F0 that is not a game message with a 0x0002 redirect.
 ///
 /// Keys: every session's key set is issued over HTTP and stored in <see cref="SessionKeyRegistry"/>; the
 /// client names its session by the 16-byte SID in clear text, and this service looks the keys up by it.
 ///
 /// Casual matchmaking (12000 / 22000) has two modes, chosen by Breaker:CasualMatchmaking:
 ///   "bots" (default): the room is filled with bot members after a short search (practice-room flow below).
-///   "players": real players are grouped by <see cref="MatchmakingCoordinator"/> and connected through
-///   <see cref="ConnectionRoomCoordinator"/> (CSMS framing, relay of room commands on the session listener).
+///   "players": real players are grouped by <see cref="MatchmakingCoordinator"/> (12xxx, matching listener) and
+///   attach to one connection room per match through <see cref="ConnectionRoomCoordinator"/> (22xxx, session
+///   listener, which also relays room commands). Both use the live GameMessage frame, as bots mode does; every
+///   frame to a player reuses that player's latest request header. Players-mode 22xxx is never redirected.
 /// Practice (32000 / 42000) always uses the practice-room flow.
 /// </summary>
 public sealed class DiarkisUdpService(
@@ -51,7 +54,6 @@ public sealed class DiarkisUdpService(
     // (stuck on "now loading", 2026-11-11).
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(30);
     private static readonly byte[] DirectoryCommand = [0x0C, 0x0C, 0, 0, 0, 1];
-    private static readonly byte[] InitMarker = [0xA0, 0x01, 0x00, 0x00];
     private static readonly byte[] RedirectMarker = [0xBE, 0xEF, 0xFE, 0xED];
 
     // Command names from the client's own name table (sub_140DA1470 in the game exe).
@@ -82,6 +84,9 @@ public sealed class DiarkisUdpService(
     private sealed class Session(string sid, DiarkisKeySet keys, IPEndPoint remote)
     {
         public string Sid { get; } = sid;
+        // The login token these keys were issued to (null = unbound), captured when the session opens: the key registry
+        // forgets keys after 15 minutes, a session can last longer.
+        public string? BoundUser { get; init; }
         public DiarkisKeySet Keys { get; } = keys;
         public IPEndPoint Remote { get; set; } = remote;
         public DateTimeOffset LastSeen { get; set; } = DateTimeOffset.UtcNow;
@@ -99,11 +104,15 @@ public sealed class DiarkisUdpService(
         public bool PracticeTrial;           // room set to Trial Match (32026 rivalBot 0): fill it with bot members
         public ushort RoomBase = CmdPracticeRoom;  // message family of the current room: 32000 practice, 12000 casual
         public bool CasualAutofillStarted;   // the 30 s autofill timer is running / has run for this room
-        public string? ClientPublicAddress;
-        public string? ClientLanAddress;
+        public string? ServerSeenAddress;   // "ip:port" this server put in its latest heartbeat reply (the client's own address)
+        public IReadOnlyList<string> ClientLocalAddresses = [];   // the client's local addresses, from its first heartbeat
         // Real-player matchmaking ("players" mode): identity from the CSMS frames, outgoing fragment counter.
         public string? UserId;
         public ushort Platform;
+        public GameMessage? LastCasualRequest;   // the latest 12xxx request: every frame to this session reuses its header
+        public byte LastCasualVersion = 1;   // command version of that request, reused for pushes
+        public GameMessage? LastConnectionRequest;   // the latest 22xxx request (session listener): its header frames every 22xxx to this session
+        public byte LastConnectionVersion = 1;   // command version of that request
         public ushort FragmentSequence;
         public DateTimeOffset NextQueueKeepalive = DateTimeOffset.UtcNow;
     }
@@ -223,17 +232,48 @@ public sealed class DiarkisUdpService(
                     return;
                 }
 
-                _sessions[sid] = new Session(sid, keys, remote);
-                logger.LogInformation("Diarkis {Listener} session open sid={Sid} from={Remote}", _name, sid, remote);
+                var opened = new Session(sid, keys, remote) { BoundUser = sessionKeys.BoundUser(sid) };
+                _sessions[sid] = opened;
+                logger.LogInformation("Diarkis {Listener} session open sid={Sid} from={Remote} bound={Bound}", _name, sid, remote,
+                    opened.BoundUser is null ? "no" : SensitiveLog.Id(opened.BoundUser));
             }
             else
             {
                 session.Remote = remote;
                 session.LastSeen = DateTimeOffset.UtcNow;
+                TouchPlayer(session);
             }
         }
 
         await SendAsync(udp, DiarkisPacketFactory.Ack(0), remote, ct);  // bare ACK, sequence 0
+    }
+
+    // A live session keeps its queued player from expiring (called under _gate; the coordinator lock is the inner one).
+    private void TouchPlayer(Session session)
+    {
+        if (!sessionListener && coordinator is not null && session.UserId is { } userId)
+            coordinator.Touch(userId, session.LastSeen);
+    }
+
+    // A game restart gives a new sid with the same user id: the old session closing must not drop the player's
+    // current queue entry or match. Call under _gate, after the session left _sessions.
+    private IReadOnlyList<OutgoingCsms> RemoveUserIfLastSession(Session session)
+    {
+        if (coordinator is null || session.UserId is null
+            || _sessions.Values.Any(s => s.UserId == session.UserId))
+            return [];
+        return coordinator.RemoveSession(session.UserId);
+    }
+
+    // Session listener: the user's last session here closed (FIN or idle timeout), so it leaves its connection room.
+    // Same rule as RemoveUserIfLastSession; matchmaking is never touched (a match or battle is not ended here).
+    // Call under _gate, after the session left _sessions.
+    private void LeaveConnectionRoomIfLastSession(Session session)
+    {
+        if (connectionRooms is null || session.UserId is null
+            || _sessions.Values.Any(s => s.UserId == session.UserId))
+            return;
+        connectionRooms.RemoveMember(session.UserId);
     }
 
     private async Task HandleFinAsync(UdpClient udp, byte[] payload, IPEndPoint remote, CancellationToken ct)
@@ -243,15 +283,18 @@ public sealed class DiarkisUdpService(
 
         var sid = Convert.ToHexString(payload, 0, SidLength).ToLowerInvariant();
         Session? session;
+        IReadOnlyList<OutgoingCsms> notices;
         lock (_gate)
         {
             if (!_sessions.Remove(sid, out session))
                 return;
+            notices = RemoveUserIfLastSession(session);
+            LeaveConnectionRoomIfLastSession(session);
         }
 
-        coordinator?.RemoveSession(session.UserId);
         // Bare ACK carrying our next DAT sequence (captures: teardown).
         await SendAsync(udp, DiarkisPacketFactory.Ack(session.NextSequence), remote, ct);
+        await SendCasualAsync(udp, notices, ct);   // 12116 to the rest of a match the leaver was in
         logger.LogInformation("Diarkis {Listener} session closed sid={Sid}", _name, sid);
     }
 
@@ -269,6 +312,7 @@ public sealed class DiarkisUdpService(
                 return;
 
             session.LastSeen = DateTimeOffset.UtcNow;
+            TouchPlayer(session);
             if (session.Unacked.Remove(sequence, out var acked))
                 LogAcked(session, sequence, acked);
             var sidBytes = payload.AsSpan(0, SidLength);
@@ -311,6 +355,7 @@ public sealed class DiarkisUdpService(
 
             session.Remote = remote;
             session.LastSeen = DateTimeOffset.UtcNow;
+            TouchPlayer(session);
             if (session.SeenClientSequences.Count >= MaxSeenSequences)
                 session.SeenClientSequences.Clear();
             duplicate = !session.SeenClientSequences.Add(sequence);
@@ -385,17 +430,15 @@ public sealed class DiarkisUdpService(
         {
             if (command == CmdCasualRoom && coordinator is not null)
             {
-                await ProcessCsmsAsync(udp, session, command, plaintext, ct);
+                await HandleCasualPlayersAsync(udp, session, version, plaintext, ct);
                 return;
             }
 
-            if (command == CmdCasualConnection)
+            // The connection room (22xxx) on the live GameMessage frame, never redirected. A 0x55F0 that is not
+            // a game message falls through to the probe redirect below.
+            if (command == CmdCasualConnection && sessionListener && IsGameMessage(plaintext))
             {
-                // Join/attach is handled by the connection-room coordinator (session listener); the session
-                // listener then redirects the client to the matching listener.
-                if (await ProcessCsmsAsync(udp, session, command, plaintext, ct) && sessionListener)
-                    await SendDatAsync(udp, session, CmdRedirect, 0, 0xFF,
-                        [.. RedirectMarker, .. Encoding.ASCII.GetBytes(MatchingAddress)], ct);
+                await HandleConnectionPlayersAsync(udp, session, version, plaintext, ct);
                 return;
             }
 
@@ -475,18 +518,37 @@ public sealed class DiarkisUdpService(
         IPEndPoint remote,
         CancellationToken ct)
     {
-        // Init:      [4-byte ms counter][A0 01 00 00][BE32 len][public address][BE32 len][LAN address]
-        // Heartbeat: [4-byte ms counter][A0 01 00 00]
-        if (plaintext.Length > 8 && TryParseInitAddresses(plaintext, out var publicAddress, out var lanAddress))
+        // Client -> server (sub_140DD2820; breakers decomp diarkis_room_commands.md, "The heartbeat"): bytes 0-7 =
+        // the client's clock in ms since 1970, low byte first. Bytes 4-7 are the clock's upper half (A0 01 00 00
+        // until Oct 2026, A1 since, A2 since 21 Nov 2026), not a marker. On the first heartbeat of a connection a
+        // text list follows (4-byte BE length + ASCII per item): the client's own LOCAL addresses.
+        // Server -> client (sub_140DD3D60): [01][time][everything after = the client's own address as text]. That
+        // text is the address this server sees; the client recognises itself in a 127 push by it.
+        var serverSeen = $"{remote.Address}:{remote.Port}";
+        session.ServerSeenAddress = serverSeen;
+        if (plaintext.Length > 8)
         {
-            session.ClientPublicAddress = publicAddress;
-            session.ClientLanAddress = lanAddress;
-            logger.LogInformation("Diarkis {Listener} client addresses public={Public} lan={Lan}", _name, publicAddress, lanAddress);
+            if (TryReadTextList(plaintext.AsSpan(8), out var locals))
+            {
+                session.ClientLocalAddresses = locals;
+                logger.LogInformation("Diarkis {Listener} client addresses seen={Seen} local=[{Local}]",
+                    _name, serverSeen, string.Join(", ", locals));
+            }
+            else
+            {
+                logger.LogWarning("Diarkis {Listener} heartbeat address list unreadable ({Length} bytes after the time): {Hex}",
+                    _name, plaintext.Length - 8, SensitiveLog.Hex(plaintext.AsSpan(8)));
+            }
         }
+        // The connection room (players mode) gets the addresses for the 127 push; no-op for a user in no room.
+        if (sessionListener && session.UserId is { } userId)
+            connectionRooms?.SetEndpoints(userId, serverSeen, session.ClientLocalAddresses);
 
-        // Reply: [01][counter echo][A0 01 00 00][the address the server sees]
-        var counter = plaintext.AsSpan(0, Math.Min(4, plaintext.Length)).ToArray();
-        byte[] reply = [0x01, .. counter, .. InitMarker, .. Encoding.ASCII.GetBytes($"{remote.Address}:{remote.Port}")];
+        // The 8 time bytes go back as received (the client reads them high byte first and only derives its own
+        // delay figure from them); a shorter heartbeat is zero-padded, as the client needs at least 9 bytes.
+        var time = new byte[8];
+        plaintext.AsSpan(0, Math.Min(8, plaintext.Length)).CopyTo(time);
+        byte[] reply = [0x01, .. time, .. Encoding.ASCII.GetBytes(serverSeen)];
         await SendDatAsync(udp, session, CmdInitOrHeartbeat, version, 0x01, reply, ct);
 
         if (!sessionListener && !session.Bootstrapped)
@@ -504,24 +566,22 @@ public sealed class DiarkisUdpService(
         return SendDatAsync(udp, session, CmdUdpRequestHolePunch, 1, 0xFF, request, ct);
     }
 
-    private static bool TryParseInitAddresses(byte[] plaintext, out string? publicAddress, out string? lanAddress)
+    // A Diarkis text list: items one after another, each a 4-byte BE length + ASCII. False when an item runs past the end.
+    private static bool TryReadTextList(ReadOnlySpan<byte> data, out IReadOnlyList<string> items)
     {
-        publicAddress = lanAddress = null;
-        try
+        var list = new List<string>();
+        items = list;
+        while (!data.IsEmpty)
         {
-            if (!plaintext.AsSpan(4, 4).SequenceEqual(InitMarker))
+            if (data.Length < 4)
                 return false;
-            var publicLength = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(plaintext.AsSpan(8, 4));
-            publicAddress = Encoding.ASCII.GetString(plaintext, 12, publicLength);
-            var offset = 12 + publicLength;
-            var lanLength = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(plaintext.AsSpan(offset, 4));
-            lanAddress = Encoding.ASCII.GetString(plaintext, offset + 4, lanLength);
-            return true;
+            var length = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data);
+            if (length > (uint)(data.Length - 4))
+                return false;
+            list.Add(Encoding.ASCII.GetString(data.Slice(4, (int)length)));
+            data = data[(4 + (int)length)..];
         }
-        catch (ArgumentException)
-        {
-            return false;
-        }
+        return true;
     }
 
     // Research aid: with BREAKER_CAPTURE_DIR set, unhandled commands are saved whole (decrypted).
@@ -972,39 +1032,219 @@ public sealed class DiarkisUdpService(
 
     // --- real-player matchmaking ("players" mode), from the matchmaking restoration (PR #6) ---
 
-    private async Task<bool> ProcessCsmsAsync(UdpClient udp, Session session, ushort command, byte[] plaintext, CancellationToken ct)
+    // Casual matchmaking (12xxx) for real players, on the live GameMessage frame like bots mode. The coordinator
+    // decides what to send; every frame to a target reuses that target's latest request header (user id, serial).
+    private async Task HandleCasualPlayersAsync(
+        UdpClient udp, Session session, byte version, byte[] plaintext, CancellationToken ct)
+    {
+        CaptureCommand(CmdCasualRoom, version, plaintext);
+        GameMessage msg;
+        try
+        {
+            msg = GameMessage.Parse(plaintext);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or MessagePackSerializationException)
+        {
+            logger.LogWarning(ex, "Diarkis {Listener} casual: unreadable game message", _name);
+            return;
+        }
+
+        if (!ClaimsOwnUser(session, msg.UserId, msg.Id))
+            return;
+        session.UserId = msg.UserId;
+        session.Platform = 3;
+        session.LastCasualRequest = msg;
+        session.LastCasualVersion = version;
+        logger.LogInformation("Casual request id={Id} serial={Serial} user={User} data={Data}",
+            msg.Id, msg.Serial, SensitiveLog.Id(msg.UserId), SensitiveLog.Data(msg.Data));
+
+        IReadOnlyList<OutgoingCsms> messages;
+        try
+        {
+            messages = coordinator!.Handle(new CsmsPacket(msg.UserId, 3, (uint)msg.Id, "025348", msg.Data, false));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Never leave the client waiting: answer a rejected casual request with a plain status 0.
+            logger.LogWarning(ex, "Diarkis {Listener} casual request {Id} rejected; answering status 0", _name, msg.Id);
+            if (msg.Id is >= 12000 and <= 12099)
+                await TrySendCasualAsync(udp,
+                    new OutgoingCsms(msg.UserId, 3, (uint)msg.Id + 1000, "{\"status\":0}", Push: false), ct);
+            return;
+        }
+
+        await SendCasualAsync(udp, messages, ct);
+    }
+
+    // Frames each coordinator message with its target's latest request header and sends it. Never call this
+    // while holding _gate. Messages up to the first nonzero Delay go out now; the rest follow in order on a
+    // background task (each waits its Delay after the previous one). One failed send is logged and skipped,
+    // never abandoning the rest; a target with no live session at send time is skipped.
+    private async Task SendCasualAsync(UdpClient udp, IReadOnlyList<OutgoingCsms> messages, CancellationToken ct)
+    {
+        var split = 0;
+        while (split < messages.Count && messages[split].Delay <= TimeSpan.Zero)
+            split++;
+        foreach (var message in messages.Take(split))
+            await TrySendCasualAsync(udp, message, ct);
+        if (split == messages.Count)
+            return;
+
+        var later = messages.Skip(split).ToArray();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                foreach (var message in later)
+                {
+                    if (message.Delay > TimeSpan.Zero)
+                        await Task.Delay(message.Delay, ct);
+                    await TrySendCasualAsync(udp, message, ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Delayed casual dispatch failed");
+            }
+        }, CancellationToken.None);
+    }
+
+    private async Task TrySendCasualAsync(UdpClient udp, OutgoingCsms message, CancellationToken ct)
     {
         try
         {
-            var packet = CsmsCodec.Parse(plaintext, fromClient: true);
-            session.UserId = packet.UserId;
-            session.Platform = packet.Platform;
-            IReadOnlyList<OutgoingCsms>? messages = command switch
+            // A delayed match message of a group that dissolved meanwhile is stale (called outside _gate).
+            if (message.GroupId is { } groupId && coordinator?.IsInGroup(message.TargetUserId, groupId) != true)
             {
-                CmdCasualRoom when coordinator is not null => coordinator.Handle(packet),
-                CmdCasualConnection when connectionRooms is not null => connectionRooms.Handle(packet),
-                _ => null
-            };
-            if (command == CmdCasualConnection && connectionRooms is not null)
-                connectionRooms.SetEndpoints(packet.UserId, session.ClientPublicAddress, session.ClientLanAddress);
+                logger.LogInformation("stale match message {Id} to {User} skipped", message.SubId, message.TargetUserId);
+                return;
+            }
 
-            foreach (var message in messages ?? [])
+            foreach (var target in SessionsOf(message.TargetUserId))
             {
-                var response = CsmsCodec.BuildResponse(
-                    message.TargetUserId, message.TargetPlatform, message.SubId, message.Data, push: message.Push);
+                if (target.LastCasualRequest is not { } header)
+                {
+                    logger.LogWarning("Casual push id={Id} skipped: user {User} has no request to take a header from",
+                        message.SubId, message.TargetUserId);
+                    continue;
+                }
+
+                logger.LogInformation("Casual send id={Id} user={User} data={Data}", message.SubId, SensitiveLog.Id(message.TargetUserId), SensitiveLog.Data(message.Data));
+                await SendDatAsync(udp, target, CmdCasualRoom, target.LastCasualVersion, 0x01, header.Reply((int)message.SubId, message.Data), ct);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Casual send id={Id} to user {User} failed", message.SubId, SensitiveLog.Id(message.TargetUserId));
+        }
+    }
+
+    // Players-mode connection room (22xxx) on the session listener, on the live GameMessage frame (live run
+    // 20261129-224706: the host's 22000 {connectionRoomId} is a GameMessage). The coordinator decides what to
+    // send; every frame to a target reuses that target's latest 22xxx header. A player the coordinator does not
+    // know (no match, no room) gets the live-accepted single-player answer of bots mode.
+    private async Task HandleConnectionPlayersAsync(
+        UdpClient udp, Session session, byte version, byte[] plaintext, CancellationToken ct)
+    {
+        GameMessage msg;
+        try
+        {
+            msg = GameMessage.Parse(plaintext);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or MessagePackSerializationException)
+        {
+            CaptureCommand(CmdCasualConnection, version, plaintext);
+            logger.LogWarning(ex, "Diarkis {Listener} connection room: unreadable game message", _name);
+            return;
+        }
+
+        if (!ClaimsOwnUser(session, msg.UserId, msg.Id))
+            return;
+        session.UserId = msg.UserId;
+        session.Platform = 3;
+        session.LastConnectionRequest = msg;
+        session.LastConnectionVersion = version;
+        logger.LogInformation("Connection request id={Id} serial={Serial} user={User} bytes={Length}",
+            msg.Id, msg.Serial, ShortId(msg.UserId), msg.Data.Length);
+        logger.LogDebug("Connection request id={Id} data={Data}", msg.Id, msg.Data);
+
+        if (connectionRooms?.Owns(msg.UserId) != true)
+        {
+            logger.LogInformation("Connection request id={Id} from {User}: no match or room, single-player answer",
+                msg.Id, ShortId(msg.UserId));
+            await HandlePracticeConnectionAsync(udp, session, version, plaintext, ct, CmdCasualConnection);   // captures it
+            return;
+        }
+
+        CaptureCommand(CmdCasualConnection, version, plaintext);
+        IReadOnlyList<OutgoingCsms> messages;
+        try
+        {
+            messages = connectionRooms.Handle(new CsmsPacket(msg.UserId, 3, (uint)msg.Id, "025348", msg.Data, false));
+            // The addresses from this session's heartbeats (it usually precedes the attach), for the 127 push.
+            connectionRooms.SetEndpoints(msg.UserId, session.ServerSeenAddress, session.ClientLocalAddresses);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Never leave the client waiting: answer a rejected connection request with a plain status 0.
+            logger.LogWarning(ex, "Diarkis {Listener} connection request {Id} rejected; answering status 0", _name, msg.Id);
+            if (msg.Id is >= 22000 and <= 22099)
+                await SendConnectionAsync(udp,
+                    [new OutgoingCsms(msg.UserId, 3, (uint)msg.Id + 1000, "{\"status\":0}", Push: false)], ct);
+            return;
+        }
+
+        await SendConnectionAsync(udp, messages, ct);
+    }
+
+    // The 22xxx twin of TrySendCasualAsync: frames each message with its target's latest 22xxx request header
+    // (command 22000, status 1, as bots mode does) and sends it. A target with no header is skipped and logged;
+    // one failed send is logged and skipped. Never call this while holding _gate.
+    private async Task SendConnectionAsync(UdpClient udp, IReadOnlyList<OutgoingCsms> messages, CancellationToken ct)
+    {
+        foreach (var message in messages)
+        {
+            try
+            {
                 foreach (var target in SessionsOf(message.TargetUserId))
                 {
-                    var envelope = DiarkisPacketFactory.BuildEnvelope(command, 1, message.Push ? (byte)0xFF : (byte)1, response, target.Keys);
-                    await SendBodyAsync(udp, target, envelope, ct);
+                    if (target.LastConnectionRequest is not { } header)
+                    {
+                        logger.LogWarning("Connection push id={Id} skipped: user {User} has no request to take a header from",
+                            message.SubId, ShortId(message.TargetUserId));
+                        continue;
+                    }
+
+                    logger.LogInformation("Connection send id={Id} user={User} bytes={Length}",
+                        message.SubId, ShortId(message.TargetUserId), message.Data.Length);
+                    logger.LogDebug("Connection send id={Id} data={Data}", message.SubId, message.Data);
+                    await SendDatAsync(udp, target, CmdCasualConnection, target.LastConnectionVersion, 0x01,
+                        header.Reply((int)message.SubId, message.Data), ct);
                 }
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Connection send id={Id} to user {User} failed", message.SubId, ShortId(message.TargetUserId));
+            }
+        }
+    }
+
+    // The login token is a credential: new log lines keep its first 8 characters.
+    private static string ShortId(string userId) => userId.Length <= 8 ? userId : userId[..8];
+
+    // Review I3: a game message's header user must be the user these session keys were issued to (when the keys are
+    // bound; see SessionKeyRegistry). Otherwise one logged-in client could queue or attach as any number of users.
+    private bool ClaimsOwnUser(Session session, string userId, int messageId)
+    {
+        var bound = session.BoundUser;
+        if (bound is null || string.Equals(bound, userId, StringComparison.Ordinal))
             return true;
-        }
-        catch (InvalidDataException ex)
-        {
-            logger.LogWarning(ex, "Diarkis {Listener} invalid CSMS cmd=0x{Command:X4} from {Remote}", _name, command, session.Remote);
-            return false;
-        }
+        logger.LogWarning("Diarkis {Listener} sid={Sid}: message {Id} claims user {Claimed}, but its keys belong to {Bound}; dropped",
+            _name, session.Sid, messageId, SensitiveLog.Id(userId), SensitiveLog.Id(bound));
+        return false;
     }
 
     private async Task HandleSessionRoomAsync(
@@ -1029,6 +1269,10 @@ public sealed class DiarkisUdpService(
         catch (InvalidDataException ex)
         {
             logger.LogWarning(ex, "Diarkis {Listener} invalid session-room cmd={Command} from {Remote}", _name, command, session.Remote);
+            // The bytes we could not parse are the evidence for fixing the parser (saved with BREAKER_CAPTURE_DIR set).
+            CaptureCommand(command, version, plaintext);
+            logger.LogWarning("Diarkis {Listener} session-room cmd={Command} plaintext ({Length} bytes): {Hex}",
+                _name, command, plaintext.Length, SensitiveLog.Hex(plaintext));
         }
     }
 
@@ -1100,25 +1344,44 @@ public sealed class DiarkisUdpService(
         using var timer = new PeriodicTimer(_retransmitInterval);
         while (await timer.WaitForNextTickAsync(ct))
         {
+            try
+            {
+                await RetransmitTickAsync(udp, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // One bad iteration must not stop resends, keepalives, the idle sweep and the fill for everyone.
+                logger.LogWarning(ex, "Diarkis {Listener} retransmit tick failed; continuing", _name);
+            }
+        }
+    }
+
+    private async Task RetransmitTickAsync(UdpClient udp, CancellationToken ct)
+    {
+        {
             List<(byte[] Packet, IPEndPoint Remote)> resend = [];
             List<Session> keepalive = [];
+            List<OutgoingCsms> notices = [];
             lock (_gate)
             {
                 var now = DateTimeOffset.UtcNow;
                 coordinator?.Expire(now);
+                // Idle sessions are dropped before Tick, so no match forms with a player being dropped. Messages
+                // for the rest of their match (12116) are collected here and sent below after leaving the lock.
                 foreach (var (sid, session) in _sessions.ToArray())
                 {
                     if (now - session.LastSeen > IdleTimeout)
                     {
                         _sessions.Remove(sid);
-                        coordinator?.RemoveSession(session.UserId);
+                        notices.AddRange(RemoveUserIfLastSession(session));
+                        LeaveConnectionRoomIfLastSession(session);
                         logger.LogInformation("Diarkis {Listener} session timed out sid={Sid}", _name, sid);
                         continue;
                     }
 
                     // While a player waits in the real-player queue, the server pushes "Timeout" every 5 s
                     // (captured queue keepalive).
-                    if (!sessionListener && coordinator?.IsQueued(session.UserId) == true && now >= session.NextQueueKeepalive)
+                    if (!sessionListener && coordinator?.IsWaiting(session.UserId) == true && now >= session.NextQueueKeepalive)
                     {
                         session.NextQueueKeepalive = now + QueueKeepaliveInterval;
                         keepalive.Add(session);
@@ -1134,7 +1397,13 @@ public sealed class DiarkisUdpService(
                                 _name, sequence, EnvelopeCommand(envelope), count, sid);
                     }
                 }
+
+                // Matches the fill timer forms, after the sweep above: sent below with the 12116 notices.
+                if (coordinator is not null)
+                    notices.AddRange(coordinator.Tick(now));
             }
+
+            await SendCasualAsync(udp, notices, ct);
 
             foreach (var (packet, remote) in resend)
             {

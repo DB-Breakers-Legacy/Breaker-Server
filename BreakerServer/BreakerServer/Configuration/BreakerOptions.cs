@@ -32,6 +32,15 @@ public sealed class BreakerOptions
 
     public bool RealPlayerMatchmaking =>
         string.Equals(CasualMatchmaking, "players", StringComparison.OrdinalIgnoreCase);
+
+    // Real-player matches ("players" mode). MatchSize: slots per match (1-8). MinHumans: humans needed before
+    // bots may fill (1-MatchSize). FillWithBots: fill empty slots with bots once the oldest queued player has
+    // waited FillAfterSeconds (>= 0).
+    public int MatchSize { get; set; } = 8;
+    public int MinHumans { get; set; } = 1;
+    public bool FillWithBots { get; set; }
+    public double FillAfterSeconds { get; set; } = 30;
+
     public int UdpPort { get; set; } = 7100;
     public int UdpSessionPort { get; set; } = 7099;
 

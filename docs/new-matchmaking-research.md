@@ -650,6 +650,327 @@ client was run. Milestone 5 remains open for live validation.
 - Expanded the managed suite to 68 passing tests. Native-client validation and a
   long soak remain open.
 
+### 2026-11-29 - Native client in an AppSandbox VM, protocol harness (M2a)
+
+Branch `matchmaking-new`. Game Ver.1.9.1.002 (Steam build 20301410) with the team
+DLL, server and game both inside a VM on loopback; no Steam client or account.
+
+- Bots-mode casual queue confirmed with the real client: 12000 -> 13000,
+  12012 -> 13012 + 12101, 12005 -> 13005 + 12101 + 12120, 12017 -> 13017 +
+  12118, 12102 pages, 12105, 12119, then `battle/get_connection_server_info`
+  and `battle/start`. The M2a harness (`ProtocolTests/Harness`) plays the same
+  sequence with synthetic clients.
+- Error 320001603 "the battle did not start. Startup information is not
+  genuine" = no Raider in the 12105 role list. The client treats the Raider
+  entry as the match host (sub_140806780 / MatchingSubModuleMatching). Bots
+  mode only works because the DLL (`casual_bots=1`) makes the survivor host.
+  Real-player matches need exactly one Raider (role 10).
+- First launch of a new save: "adjust settings?" prompt, studio logos, intro,
+  title (Start Game), privacy policy, data-usage consent (`sys/agree_kpi`),
+  cutscene, character creation (A/D picks a body type, Space confirms, Enter
+  finishes), prologue (skippable from the M menu, F). `sys/kpi` events start
+  after consent.
+- Declining the privacy policy (Esc) poisons that SteamID: every later Start
+  Game shows NETWORK ERROR right after `battle/get_stun_server_info`, even
+  with the local save deleted and a fresh server process. Tooling never sends
+  Esc before consent is accepted.
+- Local saves (`SaveGames\<accountId>\play.dat`) are encrypted (8 bits/byte of
+  entropy) and bound to the account's userId; a save copied to another SteamID
+  is rejected and the game starts character creation.
+
+### 2026-11-30 - D1: do host-added bots sync in a casual match? (static pass)
+
+Text sources only; no game run, no exe analysis. **Answer: UNKNOWN overall; LIKELY no for literal host-only
+adding.** Bot slots are made locally per client and nothing read replicates a slot to peers. The game's own
+practice model (LIKELY) is "every client makes the same bot slot, the session host owns it": test that first.
+
+PROVEN
+- DLL bots are local memory writes, no network call: `steam_api64/PracticeBots.cpp` `LobbyStartDetour` (hook of
+  GamePhaseLobby `sub_14067B260`, l.2026-2114) runs on every client with practice or `casual_bots=1` (gate
+  l.2037-2038, no host check); `AddSurvivorBot` (l.1973-2009) = `sub_1408C0B70(slots, i, 0, 100)`, role 0,
+  control 1 (fixed, l.1981), AI mode 6, owner +0xD00 = `sub_140C60F70()`, name; Raider = original
+  `sub_1408BF360(slots, 7, sub_140C60F70(), sub_140C60FD0(1,0), 0)` (l.2068-2083). Today every client adds bots.
+- The slot owner gates interactions: DLL bots with owner -1 could not finish revives/boxes; owner = host slot
+  as `sub_1408BF360` does fixed it (live 2026-11-16, decomp `docs/prompt_log.md` l.5685-5703).
+- Practice rooms are multi-human: 33001 PracticeRoomJoin, 32101 member list, 32026 "practice host only" rule
+  change pushed to the room as 32126; the 33001/32126 handlers (0x140815910, 0x14080EA30) copy rivalBot /
+  normalRule / coolDown into game +0x29..+0x2B on joiners too (decomp `docs/protocol/MATCHMAKING_PROTOCOL.md`
+  section 12; prompt_log l.423-425). Solo practice: Raider bot control 1, AI local (breakers logs "taken slots").
+- No native casual bot path: the lobby adds "RAIDER BOT" only when practice +0x28 is set (prompt_log l.426,
+  838-839). The 12105 role list must hold only P2P peers: bots in it made the client wait for their connection
+  data (live 2026-11-11, `DiarkisUdpService.cs` `TrialRoleList` comment l.896-899). The "eight players" check is
+  the Trial Match menu only (`MenuMatchCasual` sub_1409C0070, same file l.674-676).
+
+LIKELY
+- Each client fills its own 8-slot table in its lobby phase; in a multi-human practice room every client adds the
+  same Raider bot in slot 7 with owner = session host (`sub_140C60F70`: host member index when the session is
+  valid, else local slot; prompt_log l.5687-5688), so only the host's copy is "controlled here". Reason: the lobby
+  runs per client and its inputs reach every member.
+- Host-only adding therefore leaves non-hosts with no slot, so no character (spawn `sub_140324820` /
+  `sub_1406622F0` read the local slot table, prompt_log l.845, 1500).
+- `sub_1408BE6B0` "controlled here" = control 0, or control 1 and owner == local slot +0x66B8 (prompt_log
+  l.5581, not byte-matched); character +0x1FC 0/1 here, 2/3 remote (`sub_1402069C0` / `sub_140206DE0`, l.4927).
+- Player slot index = session member index: the host's lock cleanup `sub_140263D00` releases player i's locks
+  when session member i is gone (`sub_140B8D3C0(session, 0, i)`, 98.4% reconstruction, l.5592-5596). Risk: an
+  online bot slot has no session member, so the host may drop its revive/interaction locks.
+
+UNKNOWN
+- Whether the host sends state of AI characters it owns. `PacketPlayerLocation`, `PacketPlayerState`,
+  `PacketSessionPlayerInfo`, `PacketInitialSpawnInfo*`, `NetEventBattleSpawn` are RTTI names with matched
+  writers only; senders and handlers are unread.
+- What sets bot control 1 vs 3 (prompt_log l.840 "bot: 1 or 3"; candidate a4 of `sub_1408BF360`), and whether a
+  non-host copy with control 1 runs its own brain (AI attached for 0/1, `sub_14057B780`) and drifts.
+
+Runtime experiment (needs A3 + C: two real clients in one P2P match, human Raider = host)
+- Log-only DLL diagnostic that also runs with `casual_bots=0`: at lobby start the 8 slots (present, role,
+  control +0x40, owner +0xD00, kind, name), `sub_140C60F70()` and local slot; every 2 s a handle-table scan
+  (class Mob/BattleRival, slot +0x1F4, +0x1FC, position +0x60) with wall-clock time. The existing
+  "control +0x1FC" line is not enough: it only fires from a local AI update.
+- Arm 1, host-only: VM1 Raider `survivor_bots=2`, VM2 Survivor none. Synced = VM2 has those slots and Mob
+  characters whose positions track VM1's within ~1 m at the same times, "SURVIVOR BOT n" on both briefings.
+  Not synced = no slot/character on VM2 (or a crash/desync on packets for that slot).
+- Arm 2, both add the same bots (same slots, owner, names). Host-driven = VM2 copies follow VM1 positions;
+  local-only = they drift within seconds. Repeat with control 3 on VM2.
+- pktmon on both VMs: VM1->VM2 P2P bytes/s with 0 vs 2 bots; screenshots on both at the same moment.
+
+Fallback options (for the project lead; none chosen)
+1. All clients add the same bots, host owns them (server sends slot/name/look/seed to every client; non-hosts
+   control 3 or no brain). Small DLL change, matches the game's model; works only if the host sends AI state
+   (Arm 2), and the lock-cleanup risk above must be checked. Degraded form: every client runs its own bots
+   (no sync needed, but each screen sees different bots).
+2. Bots as real players: extra game copies (multi-instance, `auto_instance_steamid`) whose local player is
+   driven by the DLL AI. Uses the proven human sync path; costs one game process (GPU/RAM) per bot.
+3. Drop bots for the MVP (humans only): simplest, LIKELY runs, but changes the MVP goal.
+
+### 2026-11-30 - A5: can one VM run two game copies?
+
+**Answer: NOT SETTLED, leaning no (1 attempt in `breakers-vm1`, 8 GB, GPU-PV; the repeat was blocked).** Copy A
+(test1) reached the lobby. Copy B, launched with copy A still running, hung before the engine started and could not
+be killed. Nothing showed a refusal by the game. Until a repeat shows otherwise, assume 1 copy per VM.
+
+Static (DLL source, `steam_api64/SteamIDManager.cpp`, `SteamConfig.cpp`, `Logger.cpp`)
+- The DLL allows several copies. The slot is the first free named mutex
+  `Local\BreakersRevivedSteamIDSlot_<configured steamid>_<1..16>`. The mutex is per session and is keyed by
+  the *configured* ID, so the effective ID is `ini steamid + slot`. The ini is read once, at DLL start.
+- Slot mapping, either of:
+  - (a) Before each launch, set the ini `steamid` to that copy's account minus 1. Every copy then takes slot 1
+    of its own base, and the existing accounts work (test1 …02 needs ini …01, test2 …04 needs ini …03). Launches
+    must be staggered: write the ini only after the previous copy has logged `SteamIDManager initialized`.
+  - (b) Keep one ini value and give the second copy an account at base+2. Today's accounts are spaced by 2, so
+    with ini …01 the second copy would come up as …03, which has no account.
+- The copies share one `BreakersRevived\Logs\BreakersRevived.log`. `Logger::Init` truncates it, so copy B wipes
+  copy A's log. They also share one ini (bot settings can't differ per copy).
+- Single-instance checks: not determined. The DLL source has no such check (string search only). The exe was not
+  analysed. There is an `EasyAntiCheat` folder; no EAC process was running, and a name-filtered driver query
+  matched only DXGKrnl, vmbus and VMBusHID.
+
+Live (`F:\sandbox\runs\20261130-022039-a5\`)
+- Copy A: `play.ps1 -Account test1 -Until lobby` reached the lobby (`copyA\02-lobby.png`,
+  `01-copyA-lobby-idle.png`). The DLL logged `id=76561199900000002 configured=…01` (`copyA\BreakersRevived.log`);
+  `copyA\server.log` has `user/auth accepted numericId=76561199900000002`. Copy B's process facts below are
+  copied by hand into `notes-transcribed.txt`.
+- Copy B: ini set to …03, test2's golden save restored, `RunBreakersGame` started
+  (`02-copyB-launched.png`: no window).
+  - The process stayed at 1 thread, 40 MB private and 0 CPU, with its main thread in `ExecutionDelay`. The DLL
+    had loaded: it truncated the shared log and took slot 1 of base …03.
+  - No server request came from it.
+  - Killing copy A did not unblock it.
+  - `Stop-Process` left it as a zombie (`HasExited=True`, 193 handles). Only a guest reboot cleared it.
+- Control: a single copy started while the zombie still held slot …03_1, and it came up as **…05** (slot 2;
+  `control-single-copy-test2.txt`). This confirms the slot logic. …05 logged in on the server (`user/auth
+  accepted numericId=76561199900000005`). No input was sent. It was killed about 25 s after launch; its screen
+  and any save folder were not checked.
+- After the in-guest reboot (`Restart-Computer`), screenshots timed out, and a single copy started but never
+  logged in (`trial2-copyA\`). The API stop that followed force-stopped vm1, and then the AppSandbox API stopped
+  answering. The repeat attempt could not run.
+
+Resources (one copy, lobby; `measure-1copy.txt`)
+- Guest: 8141 MB total, 4242 MB free; commit 5766 of 10061 MB. The game used 2598 MB private and 667 MB working
+  set (88 MB when minimized). Two copies would need about 5.2 GB private in an 8 GB guest: tight even if it worked.
+- GPU: the guest `GPU Engine` counters have no instance for the game PID (GPU-PV). Host `nvidia-smi`: 38-40 %
+  utilization, 2.36 GB of 12.3 GB, which includes vm2 and the host desktop. No frame rate was measured.
+
+Untested: two copies in one match (P2P, whether an unfocused copy keeps ticking). Cause of the hang: UNKNOWN. The
+process could not be terminated, which suggests a kernel-side wait, but no stack was captured.
+Repeat run:
+- After any boot, wait for "GPU copy complete" in `appsandbox.log` before launching.
+- Launch A to the lobby, then B with ini = account - 1.
+- If B hangs, capture the thread start address and creation time (e.g. procdump/Process Explorer).
+
+### 2026-11-30 - C1: the live 22000 is a GameMessage frame; players mode moves off CsmsCodec
+
+**Answer: the real client's connection-room request (22000) uses the same `GameMessage` frame as 12xxx, so
+`CsmsCodec` cannot read it.** Players mode now parses 22xxx with `GameMessage` on the session listener, and the
+harness attaches 2, 4 and 8 clients to one room (`PlayersMode_NClients_AllJoinOneConnectionRoom`).
+
+Live evidence (bots-solo run `F:\sandbox\runs\20261129-224706\server.log`, lines ~1298-1362; the client was the
+match host, because in bots mode the DLL makes the survivor host)
+- After `battle/get_connection_server_info` the session listener received cmd 0x55F0 (178 bytes). The bots-mode
+  handler parsed it as a `GameMessage`: `id=22000 serial=24 data={"connectionRoomId":"<12105 battleRoomId>"}`.
+  The host sends the 12105 `battleRoomId`, not the 12119 `connectionRoomId`; in that run 12119 arrived only after
+  `battle/start`.
+- Reply 23000 `{"status":0,"diarkisRoomId":"<battleRoomId>-conn"}`, then push 22100 `{"roomMemberList":[{"userId"}]}`
+  (no `status` key). The log line says "42100" because the string is hard-coded; the id sent is 22100.
+- Then: RoomRegister (cmd 115, version 1; answered status 1, empty payload), 22004 `{connectionRoomId, sdpData}`
+  answered 23004 `{"status":0}`, cmd 103 (42 bytes) and cmd 127 (1 byte), both unanswered, then `battle/start`.
+  Right after `battle/start` the client closed its matching-listener session (the one that sent 12017).
+- No redirect (0x0002) was sent, and the client did not need one.
+
+Why `CsmsCodec` failed: `CsmsCodec.ParseCore` wants an 18-digit ASCII user id at offset 14, zero bytes at 32..46
+and the value 24 at offset 46. The live header has the 32-character login token at 14..46, and offset 46 is the
+request serial (24 above, 25 and up in the harness). Every live 22000 in players mode threw, and the client got no
+reply.
+
+Server behaviour after C1 (players mode, session listener)
+- 22000 (host) and 22001 (others) are treated alike. The room is the match group's room, so either id in
+  `connectionRoomId` is accepted; anything else is logged and the group's room is used.
+- Every member gets the same `diarkisRoomId` (`<battleRoomId>-conn`). 22100 goes to every member once the last human
+  has attached (the client sends 22004 only after 23000 and 22100).
+- A 22xxx from a player with no match and no room gets the bots-mode single-player answer.
+- Every frame reuses its target's latest 22xxx header (user id, serial), on command 22000 with status 1.
+
+Not covered: the non-host's 22001 body is unproven live (the harness non-hosts send the 12119 `connectionRoomId`).
+The real-client check is E1.
+
+### 2026-11-30 - E0: first real 2-player runs
+
+Two humans (vm1 Raider = host + server, vm2 Survivor), no bots. Two findings, both fixed on branch `mm-e0`.
+
+**1. A non-host given 22100 before the host's SDP gives up.** Server behaviour after C1 sent 22100 to every member
+when the last human attached.
+- Before (run `F:\sandbox\runs\20261130-095711`): the non-host (22001 joiner) got 22100 with its 23001, sent 22002
+  `{isInterrupted:1}` within ~0.5 s, left (12002) and showed error 320001612 "Failed to connect to room members". It
+  never sent a session-room command.
+- After (run `F:\sandbox\runs\20261130-103307`, env-flag experiment `BREAKER_E0_DEFER_ALLJOINED=1`): the host (the
+  22000 sender) got 22100 on the last attach; the non-host got the host's SDP as 22104 (C2 forwarding) and then
+  22100, only after the host's 22004. The non-host stayed and went on into the P2P session layer (session-room
+  cmd 104).
+- Decomp basis: breakers decomp `scripts/network/steps_read_in_full.md`, Matching states 4-6: the non-host needs
+  the host's `p2p_room_id` (in the host's 22004 `sdpData`) once 23001 and 22100 have both arrived.
+- Now the server behaviour: 22100 to the host on the last attach; to each non-host right after its 22104 for the
+  host's first 22004 once all humans are attached. A non-host that attaches after the host's 22004 gets the stored
+  host SDP as 22104 with its reply (and 22100 when all have joined); a re-attach gets both again. A non-host's own
+  22004 is forwarded and releases nothing. A room with no 22000 attacher keeps 22100 to all on the last attach.
+
+**2. The live room message (cmd 104) has a short room id with no length prefix.** Run
+`F:\sandbox\runs\20261130-104027`, vm1 `server.log` lines 845-853: the non-host's 104 (110 bytes plaintext) threw
+"Invalid room-message recipient block" because `RelayMessage` assumed the Nov-08 synthetic 52-character room id
+(block length read at offset 53). Live layout:
+- byte 0 = reliable (1);
+- the room id as ASCII with no length prefix: `1dc32a7589734b95-conn` (21 bytes, `<battleRoomId>-conn`, the
+  23000 `diarkisRoomId`);
+- a 4-byte big-endian recipient-block length (0x24 = 36);
+- the recipients, each a 4-byte BE length + ASCII: one 32-character login token (the host's);
+- the message: the remaining 48 bytes (110 - 1 - 21 - 4 - 36).
+- Now the server reads the room id after byte 0 (the live `<battleRoomId>-conn` or the legacy 52-character id), then
+  the block and the message; an unknown room id is rejected. The push to each recipient is unchanged (cmd 104,
+  `U32(len) + message`, sender's reliable flag); whether the client accepts it is the next live rung.
+- Commands 103, 19, 24 and 127 (and the 127 mesh push) still assume 18-character uids and the 52-character room
+  id: plan task C6.
+
+**Room pushes need version 1 (rea + Ghidra 12.2 in breakers-re, team project = this exe, SHA-256 match).**
+- Run F:\sandbox\runs\20261130-111153: the server relayed the non-host's 104 to the host, the host ACKed each copy,
+  and never answered; the non-host retried 3x, then failed with 320001612.
+- `FUN_140d8d800` (the room push dispatcher) runs its `switch (command)` only when the push's version is 1. Its cases
+  include 0x67 -> `FUN_140d8a250` (103 broadcast), 0x68 -> `FUN_140d8a630` (104 message) and 0x7f -> `FUN_140d93f40`
+  (127 P2P sync). `rea xrefs` shows `FUN_140d8a630` has no other caller, so a version-0 push is ACKed and dropped.
+  The server sent 103, 104 and 127 as version 0; they now go as version 1 (`RoomPushVersion`; test
+  `RoomMessage_LiveLayout_RelaysToTheNamedRecipient` asserts it).
+- The 103 and 104 handlers both split the payload into a bytes list. Items that start with the 4 bytes at
+  `DAT_14128fe3c` (`FUN_140da6ee0`; the decomp notes say `0C 0A 0F 0E`) go to the RPC listener; others raise
+  "member message" (104, `FUN_140d96d70`, listener +0xb8) or "member broadcast" (103) with the raw item bytes; no
+  sender id is read at that layer. Our 104 payload (one item = the message) has that shape.
+- The client's Diarkis command-name table (`FUN_140da1470`, rea): 1 TcpHeartbeat/UdpEcho, 2 Reconnect, 3 UdpPing,
+  4 ClientKey, 10 RoomIncrementProperty, 11 RoomGetMembers, 12 RoomMigrate, 13 RoomGetNumOfMembers, 14 RoomOwnerChange,
+  18 RoomRelay, 19 RoomRelayProfile, 20 RoomMigrateComplete, 23 RoomRelayTo, 24 RoomRelayToProfile, 100 RoomCreate,
+  101 RoomJoin, 102 RoomLeave, 103 RoomBroadcast, 104 RoomMessage, 106 RoomJoinRandom, 107 RoomUpdateProperties,
+  108 RoomGetProperties, 109 RoomGetOwner, 110-114 Group*, 115 RoomRegister, 116 RoomFindByType, 117 RoomReserve,
+  118 RoomCancelReserve, 120 FieldSyncInit, 121 FieldSync, 123 FieldDisappear, 125 RoomChat, 126 RoomChatLog,
+  127 RoomStartP2PSync, 128 RoomObjectSync, 129 RoomObjectUpdate, 130 RoomPropertiesSync, 200-225 MatchMaker*,
+  301 RoomNotifyP2PConnectCompleted, 303 UdpRequestHolePunch, 304 UdpNotifyHolePunchDone, 305 UdpCheckNATType,
+  700-702 DirectMessage*, 800-807 Session*. Mismatch with our server: inbound 103 is RoomBroadcast, not
+  "RegisterMemberId" (ConnectionRoomCoordinator `RegisterMemberId`); 127 RoomStartP2PSync is left unanswered, while
+  the decomp notes (`diarkis_room_commands.md`) say each 127 must be answered with a 127 push (keys + addresses) to
+  every member. Plan task C6.
+- Run F:\sandbox\runs\20261130-121903 (version 1): the host ACKs each 104 and still does not answer. The next question
+  is what the game does with a member message (the subscriber of the +0xb8 event), and whether the item must carry
+  the sender.
+
+**P2P bootstrap (branch `mm-e0`; client side: breakers decomp `scripts/network/diarkis_room_commands.md`).**
+- 2026-11-30, heartbeat (cmd 1): bytes 0-7 are now read as the client's clock whatever they are (bytes 4-7 =
+  `A2 01 00 00` since 21 Nov 2026, so the old `A0 01 00 00` "InitMarker" check never matched and no address was
+  stored); any bytes after them are a text list of the client's LOCAL addresses. The session stores them plus the
+  `ip:port` the server sees (the text of its heartbeat reply), and the connection room gets both
+  (`SetEndpoints`, on attach and on every later heartbeat). The reply echoes all 8 time bytes as received. Test
+  `PlayersMode_Heartbeat_StoresTheServerSeenAndLocalAddresses` (red before: the reply echoed `A0`, not `A2`).
+- 2026-11-30, 127 RoomStartP2PSync: no response; each inbound 127 sends the 127 push (version 1, status 0xFF,
+  reliable) to every member, sender included: a bytes list with one item = 48 random bytes per room (AES key, IV,
+  HMAC key; reused for later pushes) + pairs (32-char user id, Base64 of [server-seen `ip:port`, local addresses...]).
+  Members with no server-seen address are left out (warning). The old `BuildMesh` (48 zero bytes, 18-char ids,
+  `127.0.0.1:0`, sent to the 103 sender only) is gone. Tests `StartP2PSync_*` and harness
+  `PlayersMode_StartP2PSync_PushesEveryMembersAddressesToEveryMember` (red before: no push at all).
+- 2026-11-30, 103 RoomBroadcast (was mis-read as "RegisterMemberId", which required exactly 69 bytes; the live 103
+  was 42 bytes and threw): body `[reliable][room id ASCII, no length][message]` (live `<battleRoomId>-conn` or the
+  legacy 52-char id); no response; every OTHER member gets 103 (v1, 0xFF, the sender's reliable flag) with
+  `U32(len) + message`. No echo to the sender (unknown whether the official server sent one). Tests
+  `RoomBroadcast_LiveRoomId_PushesTheMessageToTheOtherMembers` (red before: "Invalid member-ID registration") and
+  `RoomBroadcast_UnknownRoomId_IsRejected`. Still on 18-char uids: 19 and 24 (plan C6); cmd 11 too.
+
+**Live after the three fixes (run F:\sandbox\runs\20261130-132909, build 87d13fcf62c2).** The heartbeat now gives
+both clients' addresses (`client addresses seen=<vm2 tailnet ip>:55511 local=[..., 192.168.42.3:55511]`). One matching
+heartbeat list was "unreadable" (56 bytes: two valid entries, then 11 bytes `FF`): the parser should stop at the
+first bad entry instead of rejecting the list. Otherwise unchanged: the non-host sends 104 x3, nobody sends 127, 1612.
+
+**Why nobody sends 127 (rea).** `CSessionDiarkis` slot 12 `FUN_14054c860`: if the session is running and
+`members_present() == members_expected()` (vtable +0xa0 vs +0xa8) and not done before (+176), it sets +176 and sends
+127 (`FUN_1405076e0`), unless +232 is set. The bots-solo run sends 127 (1 of 1); with two players the host never
+reaches 2 of 2. What the session counts as "present" is the open question.
+
+**Experiment: 101 RoomJoin push (run F:\sandbox\runs\20261130-133710, env `BREAKER_E0_MEMBER_JOIN_PUSH=1`).** The
+client's 101 push handler `FUN_140d91a70` (version 1) splits a bytes list and raises "member join" per item
+(`FUN_140d968f0`, room listener +0xa0). The server pushed 101 after the non-host's 22001: to the host (item = the
+non-host's 32-char token) and to the non-host (item = the host's token). No change: no 127, same 1612. So either the
+item is not a bare user id, or "present" is counted another way. Next lookup: the game's `DiarkisRoomJoinEventArgs`
+handlers - lambdas `lambda_bf0ff081...` (type info 0x14172c0e0, next to the CSessionDiarkis RTTI, so likely the
+session's own), `lambda_9625aa57...` (0x141779de0), `lambda_6035abee...`/`lambda_b35c065e...` (0x141725400,
+0x141726440). Follow type descriptor -> complete object locator -> vftable -> `_Do_call` to the lambda body and read
+what it takes from the event args. The experiment code stays in `ConnectionRoomCoordinator.MemberJoinPushes`, off by
+default (removed later the same day: not needed).
+
+**The session join module's Diarkis handlers (rea, same day).** `rea read-bytes` reads vftables: the functor vftable
+for `lambda_bf0ff081` is 0x1411d4850 (`_Copy`/`_Move` 0x140557c40, `_Do_call` 0x140557e20). `_Do_call` is a
+RoomJoin RESULT handler: on success copy +0x90 to +0x110 (keep the room id); else state 3, error 6. It is registered by
+`CSessionDiarkisJoinModule` init `FUN_140556a60` together with three more on the same Diarkis room object:
+RoomCreation (`lambda_5267b23b`, `FUN_140557550`), RoomJoin (`lambda_bf0ff081`, `FUN_1405576b0`), RoomGetOwnerID
+(`lambda_7d155096`, `FUN_140557600`) and RoomPayload (`lambda_f72fab9b`, `FUN_140557760`). So the P2P session layer
+is built on plain Diarkis room operations: 100 RoomCreate, 101 RoomJoin, 109 RoomGetOwner (results) and room
+payload (messages). Live, the non-host sent only 104 RoomMessage (x3) and the host 115 RoomRegister; no 100/101/109
+was ever sent. Next: decompile the four `_Do_call`s (read each functor vftable with `rea read-bytes`, slot 2) and the
+join module's update to see which call it makes first and what result or message it waits for after the 104s.
+
+**Runtime trace, and the cause of 320001612 (2026-11-30, Ver.1.9.1.002).** `steam_api64\SessionTrace.cpp`
+(`session_trace=1` in steam_config.ini) hooks, log-only: the room push dispatcher `FUN_140d8d800`, the response
+dispatcher `FUN_140d8def0`, the member-message raise `FUN_140d96d70`, the CSessionDiarkis 127 check `FUN_14054c860`,
+and the member numbering `FUN_140546ed0`. Run `20261130-142553`: the host got the non-host's 104 three times, raised
+as a member message, and the 48-byte session packet began with 8 zero bytes. The session handlers (functor vftables
+0x1411d4338..0x1411d45d8, decompiled with rea) send a member message to `FUN_14054f640` -> `FUN_14054f6f0`, which
+drops the packet when its first 8 bytes equal the session's own number (+0xd8) and else looks the sender up in 8
+member slots (+0x2f0, stride 0xa0). The own number is `FUN_140546ed0(user id)` = `stoull(id)` when every character
+is a digit, else **0**. Our login tokens were 32 hex characters, so both clients numbered themselves 0: the host
+took the non-host's join messages for its own echo and never answered. `p2p_uid` in the SDP is that token (`pf_uid`
+is the SteamID). The official ids were 18 ASCII digits (legacy `CsmsCodec.ValidateUserId`; 18 chars in the 32-byte
+header field, zero padded). Fix: `AccountTokenService.TokenFor` = 18 decimal digits from the HMAC, first non-zero
+(test `AccountTokenIsEighteenDigitsTheP2PSessionCanNumber`). Saves are tied to the token, so the duo accounts were
+recreated (`duo-r` 76561199900000012 on vm1, `duo-s` ...014 on vm2).
+
+**First real two-player match (run `20261130-145910`).** With 18-digit tokens the trace shows real member numbers
+(two 18-digit numbers, one per client). The host answered the non-host's join with a 224-byte session message
+plus a 103 broadcast, both clients sent 301 (RoomNotifyP2PConnectCompleted), the host (Raider) alone called
+`battle/start`, each client uploaded its ghost player, and both screens show the match: vm1 as Cell (Larva) with
+vm2's SURVIVOR marker, vm2 in West City with the Raider's health bar. The server relayed only 4 room messages, all
+before the battle: gameplay ran peer to peer over Tailscale. That run still had the proactive 127 experiment on;
+run `20261130-152832` passed every rung 3/3 with it, and run `20261130-154658` passed with it OFF: the client sends
+its own 127 and the server's normal 127 push is enough, so both experiments (101 member join, proactive 127) are removed.
 ## Next update checklist
 
 - [x] Record the build/test/format result on merged PR #5; build and tests pass,

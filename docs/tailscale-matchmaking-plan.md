@@ -90,7 +90,7 @@ Port the multi-player logic from `origin/matchmaking/restoration-main` into the 
 client (12xxx casual, 22xxx/42xxx connection rooms, paged member lists, `able_rematch`, autofill).
 
 1. **Shared casual queue.** Sessions that send the casual role request join one queue. With
-   `Breaker:RequiredPlayers` (test-only, default 8; set to 2 for the demo) real players are put in one
+   `Breaker:MatchSize` (default 8; set to 2 for the demo) real players are put in one
    room. Free slots are filled with bots as today, after `BREAKER_AUTOFILL_SECONDS`.
 2. **Room state shared across sessions:** one room id; member list with every real player's own
    `userData`/`sdpData` plus bots. One player per role (one Raider, rest Survivors, honouring
@@ -141,8 +141,8 @@ Do this only after M3. Each player follows the steps on their own PC.
 2. **Firewall (admin).** Host: `scripts\set-tailscale-firewall.ps1 -Server -GameExe <exe> -BlockGameOutbound`.
    Player B: `-GameExe <exe> -BlockGameOutbound`.
 3. **Server (host).** `Start-BreakerServer.ps1 -Mode Host -TailscaleIP <host 100.x> -Capture`. Host mode is
-   used because in a container the server sees remote players as the Docker gateway. `RequiredPlayers=2`
-   via `$env:Breaker__RequiredPlayers` once M2 exists.
+   used because in a container the server sees remote players as the Docker gateway. `MatchSize=2`
+   via `$env:Breaker__MatchSize` once M2 exists.
 4. **ini per player:** *different `steamid` for each player*, then:
    ```ini
    backend_host=<host 100.x>

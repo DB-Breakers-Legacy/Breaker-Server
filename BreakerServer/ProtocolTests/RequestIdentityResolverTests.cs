@@ -38,8 +38,22 @@ public sealed class RequestIdentityResolverTests
         Assert.Equal(tokens.TokenFor(76561199006065890), again.TokenFor(76561199006065890));
         Assert.NotEqual(tokens.TokenFor(76561199006065890), tokens.TokenFor(76561199006065891));
         Assert.NotEqual(tokens.TokenFor(76561199006065890), otherServer.TokenFor(76561199006065890));
-        Assert.Matches("^[0-9A-F]{32}$", tokens.TokenFor(76561199006065890));
         Assert.DoesNotContain("76561199006065890", tokens.TokenFor(76561199006065890));
+    }
+
+    [Fact]
+    public void AccountTokenIsEighteenDigitsTheP2PSessionCanNumber()
+    {
+        // The client's P2P session (CSessionDiarkis) numbers each member by stoull(user id), and takes 0 for any id
+        // with a non-digit (FUN_140546ed0, Ver.1.9.1.002). Hex ids made every member 0, so the host dropped the
+        // non-host's session messages as its own echo and the join failed with 320001612 (run 20261130-142553).
+        // The official ids were 18 ASCII digits (legacy CsmsCodec): use that, first digit non-zero.
+        var tokens = new AccountTokenService(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
+        var ids = Enumerable.Range(0, 200).Select(i => tokens.TokenFor(76561199900000000 + i)).ToArray();
+
+        Assert.All(ids, id => Assert.Matches("^[1-9][0-9]{17}$", id));
+        Assert.All(ids, id => Assert.True(ulong.Parse(id) > 0));
+        Assert.Equal(ids.Length, ids.Distinct().Count());
     }
 
     [Fact]
