@@ -57,6 +57,22 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 #   -> Bin\Release\steam_api64.dll
 ```
 
+### Protect your save before you play
+
+> **Never put your real SteamID in `steam_config.ini`.** Use a made-up one, for example `7656119990000xxxx`.
+> The game picks its save folder from that SteamID. With your real one it would open your real save, and because
+> this server's login id is not the official one, the game treats that save as someone else's and starts character
+> creation over it: your official character can be lost.
+
+- **Back up your saves first:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames`
+  somewhere safe before the first run with this DLL, and again before you update the server.
+- **Server updates can reset characters made on this server.** The login id became 18 digits on 2026-11-30 (the game's
+  P2P session needs numeric ids). A character created on a server from before that change has to go through
+  character creation once more after the update. This only affects saves made with this DLL, under the made-up SteamID.
+- The DLL never touches Steam: it always runs offline, and without `steam_config.ini` it uses its own made-up default
+  SteamID. Your normal game comes back when you swap the original `steam_api64.dll` back, or with Steam's
+  "Verify integrity of game files".
+
 ### 2. Put the DLL in the game (once per PC)
 
 1. Close the game. Open the game's `bin` folder
@@ -64,7 +80,7 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 2. Rename the original `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and copy
    `Bin\Release\steam_api64.dll` in its place. To play normally again, swap them back.
 3. Copy `steam_config.ini.example` to `bin\BreakersRevived\steam_config.ini`.
-   **Every player needs a different `steamid`** in it. The defaults keep everything on this PC
+   **Every player needs a different, made-up `steamid`** in it, never their real one (see above). The defaults keep everything on this PC
    (`127.0.0.1`), with LAN broadcast off.
 
 ### 3. Start the server
@@ -113,7 +129,7 @@ A match forms as soon as `MatchSize` humans are queued. With `FillWithBots` on, 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\start-breaker-server.ps1 -TailscaleIP <host 100.x>
    ```
-4. Each player edits `bin\BreakersRevived\steam_config.ini` (keep your own, different `steamid`):
+4. Each player edits `bin\BreakersRevived\steam_config.ini` (keep your own, different, made-up `steamid`; never your real one):
    ```ini
    backend_host=<host 100.x>                ; the host uses its own 100.x too
    bind_address=<my 100.x>
