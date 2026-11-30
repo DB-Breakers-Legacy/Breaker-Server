@@ -1,7 +1,7 @@
 # Matchmaking plan - live task tracker
 
 Branch `matchmaking-new`. This file is the task-level source of truth for getting casual matchmaking working
-(MVP: 4 humans + 4 bots; 1.0: up to 8 humans). The goals, milestone acceptance criteria and toolset are in the
+(MVP: 4 humans, no bots, decided 2026-11-30; 1.0: up to 8 humans). The goals, milestone acceptance criteria and toolset are in the
 roadmap doc "Breakers Revived: matchmaking roadmap (MVP and 1.0)" (claude.ai artifact
 https://claude.ai/artifact/KZViPgR43jnmqAfHhtkEVB); this file tracks what is done, in progress and blocked.
 
@@ -50,7 +50,7 @@ Work order: **B** (plan `docs/superpowers/plans/2026-11-29-real-player-queue.md`
 | Question | Decision |
 | --- | --- |
 | What counts as a "human" for E1/F1 | Automated real game clients (`play.ps1`) for the 3-in-a-row; then one run with real people (F3) |
-| Where the 4 clients run | ~~2 test VMs x 2 game copies~~ superseded 2026-11-30: E (2 humans + 6 bots) runs on the 2 test VMs, 1 copy each; the 4-player test (F) is done as MVP testing with other players on their own PCs over Tailscale |
+| Where the 4 clients run | ~~2 test VMs x 2 game copies~~ superseded 2026-11-30: E (2 humans, no bots) runs on the 2 test VMs, 1 copy each; the 4-player test (F) is done as MVP testing with other players on their own PCs over Tailscale |
 | Where BreakerServer runs | In `breakers-vm1`, next to its 2 game copies; `vm2` connects over the tailnet |
 | Raider in the MVP match | A human (automated client queued as Raider, hosts); the other humans are Survivors, no bots |
 | If host-added bots don't sync (D1) | Research first; bring the evidence and options to the project lead before building a fallback |
@@ -58,7 +58,7 @@ Work order: **B** (plan `docs/superpowers/plans/2026-11-29-real-player-queue.md`
 | Real-people run | Project lead + up to 3 testers on their own PCs over Tailscale (needs G5 before F3) |
 | VM targeting in scripts | `-Vm <name>` parameter, default AppTesting, id looked up by name through the API (A9) |
 | AppTesting | Shrink to 8 GB; stopped while the test VMs run (ask first if the project lead is using it) |
-| Publishing | Push `matchmaking-new` as a backup after each milestone, after asking; no PRs for now |
+| Publishing | Push `matchmaking-new` as a backup after each milestone, after asking. PRs into `main`: one squashed commit per milestone, after a secrets/private-data review (first: PR #8, 2026-11-30) |
 | Two-player target (E) | ~~2 humans + bots (E1) stays the goal~~ superseded 2026-11-30: **human-only MVP** (E: 2 humans, F: 4 humans, no bots). Bots stay a testing/debugging option (DLL `casual_bots`, harness `bots-solo`) and a post-MVP feature (D). Order: E → F → (post-MVP) D. |
 
 ## A. VM fleet
@@ -169,4 +169,5 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
 | 2026-11-29 | Roadmap rewritten for MVP/1.0; RE toolset decided | roadmap doc |
 | 2026-11-30 | First real two-player match (vm1 Raider + server, vm2 Survivor, Tailscale, no bots), players-duo 3/3 | mm-e0 e67e676, run 20261130-155623 |
 | 2026-11-30 | Merged mm-e0 + mm-b8c5 (B8) into matchmaking-new, tooling players-duo into its matchmaking-new; 199 tests (3 uncached runs), players-duo pass on the merged build | run 20261130-163844 |
+| 2026-11-30 | PR #8 opened into main (DB-Breakers-Legacy/Breaker-Server): one squashed commit of matchmaking-new after a secrets/correctness review; CI build-and-test passed | PR #8 |
 | 2026-11-30 | PR review fixes: UDP game messages must claim the user the session keys were issued to (I3); ids/data/hex redacted in logs unless BREAKER_LOG_SENSITIVE=1 (I2); recipient-length overflow (M1). 201 tests; live players-duo pass with all 4 sessions bound | run 20261130-171616 |
