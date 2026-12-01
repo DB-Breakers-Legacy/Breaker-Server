@@ -71,7 +71,8 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
   character creation once more after the update. This only affects saves made with this DLL, under the made-up SteamID.
 - **The DLL guards you too:** at every start it copies `SaveGames` to `Saved\BreakersRevived-save-backups\<date-time>`
   (newest 10 kept; `save_backup_keep=<n>` changes that, `save_backup=0` turns it off). If `steamid` is a Steam account
-  that has signed in on this PC, it closes the game before the save is read and opens a note explaining why.
+  that has signed in on this PC, it stops with an error before the save is read: the game exits, and the reason is in
+  ``bin\BreakersRevived\BreakersRevived.log``.
 - The DLL never touches Steam: it always runs offline, and without `steam_config.ini` it uses its own made-up default
   SteamID. Your normal game comes back when you swap the original `steam_api64.dll` back, or with Steam's
   "Verify integrity of game files".

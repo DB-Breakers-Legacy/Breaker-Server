@@ -75,35 +75,15 @@ namespace
         }
     }
 
-    // The game's fullscreen window covers any dialog from inside the game (tested 2026-11-30), so the game is closed at
-    // once, before it reads a save, and the explanation opens in Notepad from a text file next to steam_config.ini.
+    // Fails hard: a fatal error in BreakersRevived.log, then the game exits with code 3 before it reads a save.
     [[noreturn]] void Refuse(std::uint64_t steamId)
     {
-        const std::string text =
-            "BreakersRevived stopped the game to protect your save.\r\n\r\n"
-            "steam_config.ini uses SteamID " + std::to_string(steamId) + ", which is a real Steam account on this PC.\r\n"
-            "With it, the game would open that account's official save and start character creation over it.\r\n\r\n"
-            "Fix: put a made-up steamid in bin\\BreakersRevived\\steam_config.ini (for example 7656119990000xxxx),\r\n"
-            "then start the game again. Your save was not touched.\r\n";
         Logger::Fatal("SaveGuard: steamid " + std::to_string(steamId) +
-                      " is a real Steam account on this PC (Steam registry / loginusers.vdf); closing the game before "
-                      "it reads a save");
+                      " in steam_config.ini is a real Steam account on this PC (Steam registry / loginusers.vdf). With it "
+                      "the game would open that account's official save and start character creation over it. Put a "
+                      "made-up steamid in bin\\BreakersRevived\\steam_config.ini (e.g. 7656119990000xxxx). Exiting (code 3) "
+                      "before the save is read.");
         Logger::Flush();
-
-        const fs::path note = fs::path(SteamConfig::GetPath()).parent_path() / "SAVE-PROTECTION-stopped-the-game.txt";
-        {
-            std::ofstream out(note, std::ios::binary | std::ios::trunc);
-            out << text;
-        }
-        std::wstring command = L"notepad.exe \"" + note.wstring() + L"\"";
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
-        {
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-        }
         TerminateProcess(GetCurrentProcess(), 3);
         for (;;)
             Sleep(1000);
