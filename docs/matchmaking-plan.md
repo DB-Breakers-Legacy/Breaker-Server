@@ -147,7 +147,7 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
 - [ ] G3 Lobby/P2P packets signed with a per-session secret
 - [ ] G4 1-hour soak: no growth in sessions, rooms or memory
 - [ ] G5 Outside testers onboarded (group `breakers-testers`, game ports only) - pulled ahead of F3 (decision 2026-11-30)
-  - [ ] G5a Save safety before testers play on their own PCs: the DLL copies the SaveGames folder aside at startup (dated, kept N copies) and refuses to start when `steamid` is the PC's real Steam account (if detectable, e.g. Steam's loginusers.vdf); README warns never to use a real SteamID and to back up saves (README done 2026-11-30) - new 2026-11-30 (user: "if someone else runs this on their Steam game, could it break?")
+  - [x] G5a done 2026-11-30 (`steam_api64\SaveGuard.cpp`): every start backs up SaveGames (newest 10, `save_backup`/`save_backup_keep`); a `steamid` that is a Steam account on the PC (HKCU Valve\Steam\Users, ActiveUser, loginusers.vdf) closes the game before it reads a save and opens a Notepad note (a dialog was hidden behind the fullscreen game). Live in the VMs: refusal by registry key and by loginusers.vdf (game gone in 0.5 s, note shown, save not opened); normal start backs up 7-11 MB; players-duo pass with the guard (run 20261130-182610). Original task: Save safety before testers play on their own PCs: the DLL copies the SaveGames folder aside at startup (dated, kept N copies) and refuses to start when `steamid` is the PC's real Steam account (if detectable, e.g. Steam's loginusers.vdf); README warns never to use a real SteamID and to back up saves (README done 2026-11-30) - new 2026-11-30 (user: "if someone else runs this on their Steam game, could it break?")
 
 ## H. Harness additions
 

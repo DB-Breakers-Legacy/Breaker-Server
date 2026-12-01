@@ -69,6 +69,9 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 - **Server updates can reset characters made on this server.** The login id became 18 digits on 2026-11-30 (the game's
   P2P session needs numeric ids). A character created on a server from before that change has to go through
   character creation once more after the update. This only affects saves made with this DLL, under the made-up SteamID.
+- **The DLL guards you too:** at every start it copies `SaveGames` to `Saved\BreakersRevived-save-backups\<date-time>`
+  (newest 10 kept; `save_backup_keep=<n>` changes that, `save_backup=0` turns it off). If `steamid` is a Steam account
+  that has signed in on this PC, it closes the game before the save is read and opens a note explaining why.
 - The DLL never touches Steam: it always runs offline, and without `steam_config.ini` it uses its own made-up default
   SteamID. Your normal game comes back when you swap the original `steam_api64.dll` back, or with Steam's
   "Verify integrity of game files".
