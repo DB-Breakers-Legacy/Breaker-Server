@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using BreakerServer.Authentication;
 using BreakerServer.Data;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -34,6 +36,11 @@ public class BreakerApiFactory : WebApplicationFactory<Program>
             _connection = new SqliteConnection("Data Source=:memory:");
             _connection.Open();
             services.AddDbContext<BreakerDbContext>(options => options.UseSqlite(_connection));
+
+            // Each test host its own secret, in memory: hosts running in parallel shared the content root's secret file
+            // and raced on it (CI flake 2026-11-30).
+            services.RemoveAll<AccountTokenService>();
+            services.AddSingleton(new AccountTokenService(RandomNumberGenerator.GetBytes(32)));
         });
     }
 

@@ -1,4 +1,6 @@
 using BreakerServer.Authentication;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -6,6 +8,36 @@ namespace BreakerServer.ProtocolTests;
 
 public sealed class RequestIdentityResolverTests
 {
+    [Fact]
+    public async Task AccountTokenSecret_ServersStartingTogether_ShareOneSecret()
+    {
+        // Two hosts creating account-token-secret.key at the same moment must end up with one secret, and nobody may
+        // read it half-written (CI flake 2026-11-30: user/auth answered 500 when two test hosts raced on the file).
+        var dir = Directory.CreateTempSubdirectory("breaker-secret-").FullName;
+        try
+        {
+            var environment = new FolderHostEnvironment(dir);
+            var services = await Task.WhenAll(Enumerable.Range(0, 16)
+                .Select(_ => Task.Run(() => new AccountTokenService(environment))));
+
+            Assert.Single(services.Select(x => x.TokenFor(76561199900000001)).Distinct());
+            Assert.Equal(32, File.ReadAllBytes(Path.Combine(dir, AccountTokenService.SecretFileName)).Length);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class FolderHostEnvironment(string root) : IHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "ProtocolTests";
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public string ContentRootPath { get; set; } = root;
+        public string EnvironmentName { get; set; } = "Test";
+    }
+
     [Fact]
     public void NumericUserIdIsNotAcceptedAsIdentity()
     {

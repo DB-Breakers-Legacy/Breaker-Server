@@ -44,17 +44,52 @@ public sealed class AccountTokenService
         return (100_000_000_000_000_000UL + value).ToString(CultureInfo.InvariantCulture);
     }
 
+    // Several servers (or test hosts) can start at once in one folder. The file is written to a temp name and renamed
+    // into place, so nobody reads it half-written; when two create it at the same moment, the rename of the second
+    // fails and it reads the first one's secret. Reads are retried while another process holds the file (Windows
+    // reports that as an IOException). A file shorter than 32 bytes is replaced, as before. (CI flake 2026-11-30:
+    // user/auth answered 500 when two test hosts raced on this file.)
     private static byte[] LoadOrCreateSecret(string path)
     {
-        if (File.Exists(path))
+        for (var attempt = 0; attempt < 40; attempt++)
         {
-            var existing = File.ReadAllBytes(path);
-            if (existing.Length >= 32)
-                return existing;
+            try
+            {
+                var replaceShortFile = false;
+                if (File.Exists(path))
+                {
+                    var existing = File.ReadAllBytes(path);
+                    if (existing.Length >= 32)
+                        return existing;
+                    if (attempt < 20)
+                    {
+                        Thread.Sleep(25);
+                        continue;
+                    }
+                    replaceShortFile = true;
+                }
+
+                var secret = RandomNumberGenerator.GetBytes(32);
+                var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllBytes(temp, secret);
+                try
+                {
+                    // Never overwrite a secret another server just created; only a file still too short after 20 tries.
+                    File.Move(temp, path, overwrite: replaceShortFile);
+                    return secret;
+                }
+                finally
+                {
+                    if (File.Exists(temp))
+                        File.Delete(temp);
+                }
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(25);
+            }
         }
 
-        var secret = RandomNumberGenerator.GetBytes(32);
-        File.WriteAllBytes(path, secret);
-        return secret;
+        throw new IOException($"Could not read or create the account token secret at {path}.");
     }
 }
