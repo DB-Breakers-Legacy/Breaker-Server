@@ -5,10 +5,13 @@ using System.Text;
 using BreakerServer.Configuration;
 using BreakerServer.Network;
 using BreakerServer.Protocol.Diarkis;
+using BreakerServer.Protocol.Game;
+using MessagePack;
 using BreakerServer.Services;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
+using GameClient = BreakerServer.ProtocolTests.Harness.GameClient;
 
 namespace BreakerServer.ProtocolTests;
 
@@ -19,6 +22,8 @@ namespace BreakerServer.ProtocolTests;
 /// </summary>
 public sealed class DiarkisUdpServiceTests
 {
+    // Heartbeat bytes 4-7: the upper half of the client's ms clock as captured until Oct 2026 (not a marker; the server
+    // echoes all 8 time bytes as received). The two addresses after it in InitPlaintext are the client's local ones.
     private static readonly byte[] InitMarker = [0xA0, 0x01, 0, 0];
 
     private static readonly byte[] InitPlaintext =
@@ -239,9 +244,8 @@ public sealed class DiarkisUdpServiceTests
             Assert.Equal(0, reply.Sequence);
             await client.AckServerAsync(0);
 
-            var request = CsmsCodec.BuildRequest(
-                "100000000000000001", 3, 22001, "{\"connectionRoomId\":\"ROOM\"}");
-            await client.SendCommandAsync(0x55F0, request, version: 1);
+            // A 0x55F0 probe that is not a game message (live 22xxx is a GameMessage and is answered instead).
+            await client.SendCommandAsync(0x55F0, new byte[16], version: 1);
             await client.ReceiveAckAsync(1);
             var redirect = await client.ReceiveCommandAsync(0x0002);
             Assert.Equal(1, redirect.Sequence);
@@ -281,11 +285,12 @@ public sealed class DiarkisUdpServiceTests
     }
 
     [Fact]
-    public async Task FragmentedConnectionRoomCsmsTriggersRedirect()
+    public async Task FragmentedConnectionRequestIsReassembledAndAnswered()
     {
         var registry = new SessionKeyRegistry();
         var port = FreeUdpPort();
-        var service = CreateService(port, registry, sessionListener: true, realPlayers: true);
+        var rooms = new ConnectionRoomCoordinator(new MatchmakingCoordinator(Options.Create(new BreakerOptions())));
+        var service = CreateService(port, registry, sessionListener: true, connectionRooms: rooms);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         using var client = new FakeClient(port, registry.Create(), timeout.Token);
         await service.StartAsync(timeout.Token);
@@ -297,17 +302,17 @@ public sealed class DiarkisUdpServiceTests
             await client.ReceiveCommandAsync(0x0001);
             await client.AckServerAsync(0);
 
-            var request = CsmsCodec.BuildRequest(
-                "100000000000000001",
-                3,
-                22001,
-                "{\"connectionRoomId\":\"ROOM\"}");
+            // Live frame from a user with no match, split into 100-byte fragments.
+            var request = GameClient.BuildRequestFrame(
+                GameClient.HarnessUserId(1), 22001, "{\"connectionRoomId\":\"ROOM\"}", 25);
+            Assert.True(request.Length > 100);
             await client.SendFragmentedCsmsAsync(request);
-            await client.ReceiveAckAsync(1);
-            await client.ReceiveAckAsync(2);
-            var redirect = await client.ReceiveCommandAsync(0x0002);
-            Assert.Equal(1, redirect.Sequence);
-            await client.AckServerAsync(1);
+            var reply = await client.ReceiveCommandAsync(0x55F0);
+            var message = GameMessage.Parse(reply.Plaintext);
+            Assert.Equal(23001, message.Id);
+            Assert.Equal(25U, message.Serial);
+            Assert.Contains("\"diarkisRoomId\":\"ROOM-conn\"", message.Data);
+            await client.AckServerAsync(reply.Sequence);
         }
         finally
         {
@@ -342,27 +347,34 @@ public sealed class DiarkisUdpServiceTests
             await client.ReceiveCommandAsync(0x012F);
             await client.AckServerAsync(0, 1);
 
-            var request = CsmsCodec.BuildRequest(
-                "100000000000000001",
-                3,
-                12000,
-                "{\"gameRule\":0,\"userName\":\"Player1\",\"sdpData\":\"{}\"}");
+            // Live frame: 54-byte header (serial at 46) + MessagePack map; the reply echoes the serial.
+            var header = new byte[GameMessage.HeaderLength];
+            "CSMS"u8.CopyTo(header);
+            "09.01"u8.CopyTo(header.AsSpan(4));
+            "100000000000000001"u8.CopyTo(header.AsSpan(14));
+            BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(46, 4), 25);
+            BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(50, 4), 12000);
+            var request = new byte[] { }.Concat(header).Concat(MessagePackSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["title_cd"] = "025348",
+                ["platform"] = 3,
+                ["user_id"] = "100000000000000001",
+                ["id"] = 12000,
+                ["data"] = "{\"gameRule\":0,\"userName\":\"Player1\",\"sdpData\":\"{}\"}",
+            })).ToArray();
             await client.SendCommandAsync(0x2EE0, request, version: 1);
             await client.ReceiveAckAsync(1);
 
-            var roomPush = await client.ReceiveCommandAsync(0x2EE0);
-            var pushPacket = CsmsCodec.Parse(roomPush.Plaintext, fromClient: false);
-            Assert.Equal(12120U, pushPacket.SubId);
-            Assert.True(pushPacket.IsPush);
             var createResponse = await client.ReceiveCommandAsync(0x2EE0);
-            var responsePacket = CsmsCodec.Parse(createResponse.Plaintext, fromClient: false);
-            Assert.Equal(13000U, responsePacket.SubId);
-            Assert.False(responsePacket.IsPush);
-            await client.AckServerAsync(2, 3);
+            var reply = GameMessage.Parse(createResponse.Plaintext);
+            Assert.Equal(13000, reply.Id);
+            Assert.Equal(25U, reply.Serial);
+            Assert.Equal("100000000000000001", reply.UserId);
+            await client.AckServerAsync(2);
 
             var keepalive = await client.ReceiveCommandAsync(0x00DB);
             Assert.Equal("Timeout"u8.ToArray(), keepalive.Plaintext);
-            await client.AckServerAsync(4);
+            await client.AckServerAsync(3);
         }
         finally
         {
@@ -371,35 +383,34 @@ public sealed class DiarkisUdpServiceTests
     }
 
     [Fact]
-    public async Task ConnectionAttachEmitsCsmsSequenceOverUdp()
+    public async Task ConnectionAttachEmitsLiveFrameSequenceOverUdp()
     {
         var matchmaking = new MatchmakingCoordinator(Options.Create(new BreakerOptions
         {
             UdpHost = "127.0.0.1",
-            UdpSessionPort = 7102
+            UdpSessionPort = 7102,
+            MatchSize = 1
         }));
-        string connectionId = string.Empty;
-        for (var index = 1; index <= 8; index++)
-        {
-            var userId = $"10000000000000000{index}";
-            var created = matchmaking.Handle(new CsmsPacket(
-                userId, 3, 12000, "025348", "{\"gameRule\":0}", false));
-            var roomId = System.Text.Json.JsonDocument.Parse(created[1].Data)
-                .RootElement.GetProperty("roomId").GetString()!;
-            matchmaking.Handle(new CsmsPacket(
-                userId, 3, 12017, "025348",
-                System.Text.Json.JsonSerializer.Serialize(new { roomId }), false));
-        }
-        connectionId = matchmaking.GetConnectionBinding("100000000000000001").ConnectionRoomId;
+        var userId = GameClient.HarnessUserId(1);
+        var created = matchmaking.Handle(new CsmsPacket(
+            userId, 3, 12000, "025348", "{\"gameRule\":0}", false));
+        var roomId = System.Text.Json.JsonDocument.Parse(created[0].Data)
+            .RootElement.GetProperty("roomId").GetString()!;
+        matchmaking.Handle(new CsmsPacket(
+            userId, 3, 12017, "025348",
+            System.Text.Json.JsonSerializer.Serialize(new { roomId }), false));
+        var group = matchmaking.FindConnectionGroup(userId)!;
 
+        // As in Program.cs, the session listener has the connection rooms only. Slow resends keep the
+        // silence check below free of retransmits.
         var rooms = new ConnectionRoomCoordinator(matchmaking);
         var registry = new SessionKeyRegistry();
         var port = FreeUdpPort();
         var service = CreateService(
             port,
             registry,
+            retransmitInterval: TimeSpan.FromSeconds(5),
             sessionListener: true,
-            coordinator: matchmaking,
             connectionRooms: rooms);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         using var client = new FakeClient(port, registry.Create(), timeout.Token);
@@ -412,18 +423,26 @@ public sealed class DiarkisUdpServiceTests
             await client.ReceiveCommandAsync(0x0001);
             await client.AckServerAsync(0);
 
-            var request = CsmsCodec.BuildRequest(
-                "100000000000000001", 3, 22001,
-                System.Text.Json.JsonSerializer.Serialize(new { connectionRoomId = connectionId }));
+            var request = GameClient.BuildRequestFrame(userId, 22001,
+                System.Text.Json.JsonSerializer.Serialize(new { connectionRoomId = group.ConnectionRoomId }), 25);
             await client.SendCommandAsync(0x55F0, request, version: 1);
             await client.ReceiveAckAsync(1);
-            foreach (var expected in new[] { 23001U, 22100U, 22104U, 22101U })
+            var sequences = new List<int>();
+            foreach (var expected in new[] { 23001, 22100 })
             {
-                var message = await client.ReceiveCommandAsync(0x55F0);
-                Assert.Equal(expected, CsmsCodec.Parse(message.Plaintext, fromClient: false).SubId);
+                var command = await client.ReceiveCommandAsync();
+                Assert.Equal(0x55F0, command.Envelope.Command);
+                Assert.Equal((byte?)1, command.Envelope.Status);
+                var message = GameMessage.Parse(command.Plaintext);
+                Assert.Equal(expected, message.Id);
+                Assert.Equal(25U, message.Serial);
+                Assert.Equal(userId, message.UserId);
+                if (expected == 23001)
+                    Assert.Contains($"\"diarkisRoomId\":\"{group.BattleRoomId}-conn\"", message.Data);
+                sequences.Add(command.Sequence);
             }
-            await client.ReceiveCommandAsync(0x0002);
-            await client.AckServerAsync(1, 2, 3, 4, 5);
+            await client.AckServerAsync([.. sequences]);
+            await client.ExpectSilenceAsync();   // no 0x0002 redirect follows
         }
         finally
         {

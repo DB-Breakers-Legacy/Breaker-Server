@@ -23,6 +23,24 @@ public static class ApiEndpoints
         return app;
     }
 
+    // MatchmakingCoordinator keys players by the login userId token: the live client sends it in every CSMS
+    // header and role list. HTTP bodies carry the same token, so the coordinator gets the token of the
+    // authenticated session (not the decimal account id, and not a recomputed token).
+    private static string CoordinatorUserId(RequestIdentityResolver identity, object? body) =>
+        identity.ResolveSession(body).Session;
+
+    private static async Task<string?> TryCoordinatorUserIdAsync(HttpRequest request, RequestIdentityResolver identity, CancellationToken ct)
+    {
+        try
+        {
+            return CoordinatorUserId(identity, await MessagePackHttp.ReadAsync(request, ct));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
     private static void MapGame(IEndpointRouteBuilder app)
     {
         MapGame(app, "/dbtb-prd/{title}/api");
@@ -91,7 +109,7 @@ public static class ApiEndpoints
         {
             // Real-player battles must be known to the coordinator; practice and bot matches are not tracked.
             var body = await MessagePackHttp.ReadAsync(request, ct);
-            var userId = identity.ResolveUserId(body).ToString();
+            var userId = CoordinatorUserId(identity, body);
             if (coordinator.HasConnectionRoom(userId))
                 coordinator.RequireBattle(userId);
             return responses.Respond(catalog.Get("consumePriorityPoint"));
@@ -106,7 +124,7 @@ public static class ApiEndpoints
             CancellationToken ct) =>
         {
             var body = await MessagePackHttp.ReadAsync(request, ct);
-            var userId = identity.ResolveUserId(body).ToString();
+            var userId = CoordinatorUserId(identity, body);
             if (coordinator.HasConnectionRoom(userId))
                 coordinator.RequireBattle(userId);
             return responses.Respond(catalog.Get("getBattleMemberResultList"));
@@ -352,11 +370,17 @@ public static class ApiEndpoints
             return responses.Respond(accounts.Characters(user));
         });
 
-        api.MapPost("/battle/get_diarkis_matching_server_info", (
+        api.MapPost("/battle/get_diarkis_matching_server_info", async (
+            HttpRequest request,
             ApiResponseService responses,
             SessionKeyRegistry registry,
-            IOptions<BreakerOptions> options) =>
+            RequestIdentityResolver identity,
+            IOptions<BreakerOptions> options,
+            CancellationToken ct) =>
         {
+            // The keys are bound to the caller's login token, so the UDP listener can reject game messages that claim
+            // another user (review I3). A request without a resolvable identity gets unbound keys, as before.
+            var owner = await TryCoordinatorUserIdAsync(request, identity, ct);
             // Fresh key set per session (as the official server and the Python reference do), registered so
             // the matching UDP listener can find it by SID. Wire order: SID, AES key, IV, HMAC key.
             // If all four Diarkis keys are configured, that fixed set is used instead (development override).
@@ -366,7 +390,7 @@ public static class ApiEndpoints
                     options.Value.DiarkisAesKey,
                     options.Value.DiarkisIvKey,
                     options.Value.DiarkisHashKey))
-                : registry.Create();
+                : registry.Create(owner);
             return responses.Respond(new object?[]
             {
                 0,
@@ -466,11 +490,11 @@ public static class ApiEndpoints
             // Real-player battles connect through the coordinator's connection room; practice and bot
             // matches use the session listener directly.
             var body = await MessagePackHttp.ReadAsync(request, ct);
-            var userId = identity.ResolveUserId(body).ToString();
+            var userId = CoordinatorUserId(identity, body);
             var binding = coordinator.HasConnectionRoom(userId)
                 ? coordinator.GetConnectionBinding(userId)
                 : new ConnectionBinding(options.Value.UdpHost, options.Value.UdpSessionPort, string.Empty);
-            var keys = registry.Create();
+            var keys = registry.Create(userId);
             return responses.Respond(new object?[]
             {
                 0,
@@ -494,7 +518,7 @@ public static class ApiEndpoints
             CancellationToken ct) =>
         {
             var body = ObjectTree.List(await MessagePackHttp.ReadAsync(request, ct), 2);
-            var userId = identity.ResolveUserId(body).ToString();
+            var userId = CoordinatorUserId(identity, body);
             var args = ObjectTree.List(body[1], 2);
             var roster = ObjectTree.List(args[1], 1);
             var leader = ObjectTree.Text(roster[0]);
@@ -672,7 +696,7 @@ public static class ApiEndpoints
             // A real-player battle ends in the coordinator, which frees the players for the next queue.
             if (raw is not null)
             {
-                var userId = identity.ResolveUserId(raw).ToString();
+                var userId = CoordinatorUserId(identity, raw);
                 if (coordinator.HasActiveBattle(userId))
                     coordinator.CompleteBattle(userId);
             }

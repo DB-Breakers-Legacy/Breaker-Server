@@ -84,3 +84,14 @@ __pycache__/
 !steam_api64/libMinHook.x64.lib
 # sdk_includes.rar duplicates the extracted headers next to it and is not used by any build.
 # It is ignored for new commits; remove it from the index with:  git rm --cached steam_api64/sdk_includes/sdk_includes.rar
+
+# ---- agent scratch (superpowers SDD ledgers, briefs, review packages) ----------
+.superpowers/
+.worktrees/
+
+# ---- local databases, saves and private keys (secrets review 2026-11-30) ----------
+*.sqlite3
+play.dat
+id_rsa*
+id_ed25519*
+*.p12

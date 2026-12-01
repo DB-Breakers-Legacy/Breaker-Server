@@ -9,6 +9,8 @@
 #include "LobbyMap.h"
 #include "RaiderSupers.h"
 #include "AreaDestroyStack.h"
+#include "SessionTrace.h"
+#include "SaveGuard.h"
 #include "BackendStatus.h"
 
 #include "SteamConfig.h"
@@ -72,6 +74,9 @@ static DWORD WINAPI MainThread(LPVOID)
     SteamStatsLocal::Init();
     Logger::Info("Steam emulator parts ready (before the feature hooks - see the note in dllmain.cpp)");
 
+    // Before anything slow: refuse a real SteamID and back up the saves while the game is still in its intro (G5a).
+    SaveGuard::Run(SteamIDManager::GetSteamID64());
+
     if (!OnlineCheckBypass::Init())
         Logger::Error("Breakers forced-true startup hooks failed to initialize");
 
@@ -81,6 +86,8 @@ static DWORD WINAPI MainThread(LPVOID)
         Logger::Error("Lobby map hook failed to initialize");
     if (!RaiderSupers::Init())
         Logger::Error("Raider super selection failed to initialize");
+    if (!SessionTrace::Init())
+        Logger::Error("Session trace hooks failed to initialize");
     if (!AreaDestroyStack::Init())
         Logger::Error("Area destruction stacking failed to initialize");
     BackendStatus::Check();

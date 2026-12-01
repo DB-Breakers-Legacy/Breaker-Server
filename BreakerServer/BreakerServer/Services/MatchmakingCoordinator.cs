@@ -1,7 +1,9 @@
-using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using BreakerServer.Configuration;
+using BreakerServer.Infrastructure;
 using BreakerServer.Protocol.Diarkis;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace BreakerServer.Services;
@@ -11,13 +13,21 @@ public sealed record OutgoingCsms(
     ushort TargetPlatform,
     uint SubId,
     string Data,
-    bool Push);
+    bool Push,
+    TimeSpan Delay = default,
+    string? GroupId = null);
 
 public sealed record ConnectionBinding(string Host, int Port, string ConnectionRoomId);
 
-public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
+/// <summary>The connection room of a formed match: its ids and the humans in group order (bots are never in it:
+/// they are not in the 12105 role list and never attach).</summary>
+public sealed record ConnectionGroup(string ConnectionRoomId, string BattleRoomId, IReadOnlyList<string> HumanUserIds);
+
+/// <param name="newBattleRoomId">Test seam: makes a formed match's battleRoomId (default: 16 random hex characters),
+/// so a test can replay live bytes that name the room. Not registered in DI, which uses the default.</param>
+public sealed class MatchmakingCoordinator(
+    IOptions<BreakerOptions> options, ILogger<MatchmakingCoordinator>? logger = null, Func<string>? newBattleRoomId = null)
 {
-    private const int RequiredPlayers = 8;
     private static readonly TimeSpan QueueLifetime = TimeSpan.FromMinutes(2);
 
     private sealed class Player(string userId, ushort platform)
@@ -27,36 +37,42 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         public string RoomId { get; set; } = NewId(16);
         public string RoomOwnerId { get; set; } = userId;
         public List<Player> RoomMembers { get; set; } = [];
-        public string RoomKey { get; } = RandomNumberGenerator.GetInt32(0, 100000000).ToString("D8");
         public string BattleRoomId { get; } = NewId(16);
         public string SdpData { get; set; } = "{}";
-        public string UserData { get; set; } = "{}";
-        public int DesiredRole { get; set; }
-        public int DesiredStageId { get; set; }
+        public JsonObject UserData { get; set; } = [];
+        public int DesiredRole { get; set; } = 1;
+        public string DesiredStageId { get; set; } = "unselected";
         public bool Completed { get; set; }
+        public DateTimeOffset QueuedAt { get; set; }   // when the 12017 arrived
         public MatchGroup? Group { get; set; }
         public DateTimeOffset LastSeen { get; set; } = DateTimeOffset.UtcNow;
     }
 
-    private sealed class MatchGroup
+    private sealed class MatchGroup(string battleRoomId)
     {
+        public string Id { get; } = Guid.NewGuid().ToString("N");
+        public string BattleRoomId { get; } = battleRoomId;
         public string ConnectionRoomId { get; } = NewId(16);
         public List<Player> Members { get; } = [];
+        public List<JsonObject> Bots { get; } = [];
     }
 
+    private readonly int _matchSize = options.Value.MatchSize;
+    private readonly int _minHumans = options.Value.MinHumans;
+    private readonly bool _fillWithBots = options.Value.FillWithBots;
+    private readonly double _fillAfterSeconds = options.Value.FillAfterSeconds;
     private readonly string _host = options.Value.UdpHost;
     private readonly int _port = options.Value.UdpSessionPort;
     private readonly object _sync = new();
     private readonly Dictionary<string, Player> _players = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _activeBattles = new(StringComparer.Ordinal);
-    private int _serial;
 
     public int QueueCount
     {
         get
         {
             lock (_sync)
-                return _players.Values.Count(x => x.Group is null);
+                return _players.Values.Count(x => x.Group is null && x.Completed);
         }
     }
 
@@ -73,17 +89,50 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
     {
         lock (_sync)
         {
+            var inFamily = request.SubId is >= 12000 and <= 12099;
+            // Every casual request is answered: a user with no room gets a plain status 0 (never an exception).
+            if (inFamily && request.SubId is not (12000 or 12001) && !_players.ContainsKey(request.UserId))
+            {
+                logger?.LogWarning("Casual request {SubId} from user {UserId} with no room: answered status 0",
+                    request.SubId, SensitiveLog.Id(request.UserId));
+                return [StatusReply(request)];
+            }
+
             return request.SubId switch
             {
                 12000 => Create(request),
                 12001 => Join(request),
-                12002 => StatusOnly(request, 13002),
+                12002 => Leave(request),
+                12026 => CancelMatching(request),
+                12004 => RoomMemberDataGet(request),
                 12005 => UpdateMember(request),
+                12006 => RoomDataGet(request),
+                12008 => RoomOwnerGet(request),
+                12011 => Kickout(request),
                 12012 => UpdatePreferences(request),
                 12017 => Complete(request),
+                _ when inFamily => Unhandled(request),
                 _ => throw new InvalidDataException($"Unsupported matchmaking sub-ID {request.SubId}.")
             };
         }
+    }
+
+    /// <summary>In a party room and in no match group yet (the player may not have sent 12017). The queue keepalive
+    /// is pushed to these users; <see cref="IsQueued"/> is the stricter "counted for a match".</summary>
+    public bool IsWaiting(string? userId)
+    {
+        if (userId is null)
+            return false;
+        lock (_sync)
+            return _players.TryGetValue(userId, out var player) && player.Group is null;
+    }
+
+    /// <summary>True while the user is still in that match group. The service skips delayed match messages of a
+    /// group that dissolved in the meantime.</summary>
+    public bool IsInGroup(string userId, string groupId)
+    {
+        lock (_sync)
+            return _players.TryGetValue(userId, out var player) && player.Group?.Id == groupId;
     }
 
     public bool IsQueued(string? userId)
@@ -91,7 +140,7 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         if (userId is null)
             return false;
         lock (_sync)
-            return _players.TryGetValue(userId, out var player) && player.Group is null;
+            return _players.TryGetValue(userId, out var player) && player.Group is null && player.Completed;
     }
 
     /// <summary>True when this coordinator assembled the user's battle (real-player matchmaking).
@@ -115,6 +164,17 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
             if (!_players.TryGetValue(userId, out var player) || player.Group is null)
                 throw new InvalidDataException("The user has no assembled battle connection room.");
             return new ConnectionBinding(_host, _port, player.Group.ConnectionRoomId);
+        }
+    }
+
+    /// <summary>The user's match group for the connection room, or null when the user is in no group.</summary>
+    public ConnectionGroup? FindConnectionGroup(string userId)
+    {
+        lock (_sync)
+        {
+            return _players.TryGetValue(userId, out var player) && player.Group is { } group
+                ? new ConnectionGroup(group.ConnectionRoomId, group.BattleRoomId, group.Members.Select(x => x.UserId).ToArray())
+                : null;
         }
     }
 
@@ -154,15 +214,84 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         }
     }
 
-    public void RemoveSession(string? userId)
+    /// <summary>Drops the user's state (FIN or idle timeout). Before the user's battle starts, the rest of a
+    /// formed match gets 12116 and goes back to "in room, not queued". The caller sends the result outside any lock.</summary>
+    public IReadOnlyList<OutgoingCsms> RemoveSession(string? userId)
     {
         if (userId is null)
-            return;
+            return [];
         lock (_sync)
         {
-            _activeBattles.Remove(userId);
+            var output = new List<OutgoingCsms>();
+            var inBattle = _activeBattles.Remove(userId);
+            if (!inBattle && _players.TryGetValue(userId, out var leaver) && leaver.Group is { } group)
+                output.AddRange(Dissolve(group, leaver));
             RemovePlayer(userId);
+            return output;
         }
+    }
+
+    /// <summary>Marks the user's session as alive (any datagram), so a long wait is not expired.</summary>
+    public void Touch(string userId, DateTimeOffset now)
+    {
+        lock (_sync)
+        {
+            if (_players.TryGetValue(userId, out var player))
+                player.LastSeen = now;
+        }
+    }
+
+    // The group lost `leaver` before its battle started: every other member without a battle goes back to
+    // "in room, not queued" and gets 12116 (decomp sub_14055A370). The leaver is reset too (a cancel keeps them in the room).
+    private List<OutgoingCsms> Dissolve(MatchGroup group, Player leaver)
+    {
+        var output = new List<OutgoingCsms>();
+        group.Members.Remove(leaver);
+        leaver.Group = null;
+        leaver.Completed = false;
+        foreach (var member in group.Members.ToArray())
+        {
+            if (_activeBattles.ContainsKey(member.UserId))
+                continue;   // that member's battle already started: milestone C owns it
+            group.Members.Remove(member);
+            member.Group = null;
+            member.Completed = false;
+            output.Add(Push(member, 12116, new
+            {
+                status = 0,
+                battleRoomId = group.BattleRoomId,
+                cancelPrivateRoomId = leaver.RoomId,
+                cancelPrivateRoomMemberList = new[] { leaver.UserId }
+            }));
+        }
+        return output;
+    }
+
+    // 12002: leave room and queue. A formed match dissolves (12116) unless the leaver's battle started.
+    private IReadOnlyList<OutgoingCsms> Leave(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms> { Response(player, 13002, new { status = 0 }) };
+        if (!_activeBattles.ContainsKey(player.UserId) && player.Group is { } group)
+            output.AddRange(Dissolve(group, player));
+        var remaining = player.RoomMembers.Where(x => x != player).ToArray();
+        RemovePlayer(player.UserId);
+        foreach (var member in remaining)
+            output.AddRange(RoomPages(member, member));
+        return output;
+    }
+
+    // 12026: leave the queue but stay in the party room. In a formed match this dissolves it like a leave.
+    private IReadOnlyList<OutgoingCsms> CancelMatching(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms>();
+        if (!_activeBattles.ContainsKey(player.UserId) && player.Group is { } group)
+            output.AddRange(Dissolve(group, player));
+        if (player.Group is null)
+            player.Completed = false;
+        output.Insert(0, Response(player, 13026, new { status = 0 }));
+        return output;
     }
 
     public void Expire(DateTimeOffset now)
@@ -178,37 +307,52 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         }
     }
 
+    // A user who creates or joins a room again has left the match they were in: dissolve it like a leave/FIN
+    // (12116 to the rest) and drop the old entry. A battle entry left over from a battle whose battle/result never
+    // ran is cleared too (like RemoveSession); a late battle/result then skips CompleteBattle (HasActiveBattle is false).
+    // If that battle had started, the old group is not dissolved. Returns the notices for the caller's output.
+    private List<OutgoingCsms> DropForRejoin(string userId)
+    {
+        var notices = new List<OutgoingCsms>();
+        var inBattle = _activeBattles.Remove(userId);
+        if (_players.TryGetValue(userId, out var old) && old.Group is { } group && !inBattle)
+            notices.AddRange(Dissolve(group, old));
+        RemovePlayer(userId);
+        return notices;
+    }
+
     private IReadOnlyList<OutgoingCsms> Create(CsmsPacket request)
     {
-        RemovePlayer(request.UserId);
         var player = new Player(request.UserId, request.Platform);
+        int gameRule;
         using (var data = JsonDocument.Parse(request.Data))
         {
             player.SdpData = StringProperty(data.RootElement, "sdpData");
-            player.UserData = JsonSerializer.Serialize(new Dictionary<string, object?>
-            {
-                ["userName"] = StringProperty(data.RootElement, "userName"),
-                ["userRank"] = IntProperty(data.RootElement, "userRank"),
-                ["userRivalRank"] = IntProperty(data.RootElement, "userRivalRank"),
-                ["desiredRole"] = 0,
-                ["desiredStageId"] = 0,
-                ["platform"] = request.Platform
-            });
+            player.UserData = NewUserData(data.RootElement, player);
+            gameRule = IntProperty(data.RootElement, "gameRule");
         }
+
+        // Only after the body parsed: a malformed 12000 must not dissolve the group and lose its 12116 notices.
+        var notices = DropForRejoin(request.UserId);
 
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
-        return
-        [
-            Push(player, 12120, new { roomId = player.RoomId }),
+        // The bots-mode 13000 body; the member list follows on the role request.
+        var created = new List<OutgoingCsms>
+        {
             Response(player, 13000, new
             {
                 status = 0,
                 roomId = player.RoomId,
-                roomData = "{\"gameRule\":0}",
-                roomKey = player.RoomKey
+                roomKey = "0000",
+                roomData = new { gameRule },
+                rivalBot = 1,
+                normalRule = 1,
+                coolDown = 1
             })
-        ];
+        };
+        created.AddRange(notices);
+        return created;
     }
 
     private IReadOnlyList<OutgoingCsms> Join(CsmsPacket request)
@@ -218,9 +362,13 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         var owner = _players.Values.FirstOrDefault(x => x.RoomId == roomId)
             ?? throw new InvalidDataException("The requested matchmaking room does not exist.");
         if (owner.UserId == request.UserId)
-            return [Push(owner, 12101, RoomRoster(owner)), Response(owner, 13001, new { status = 0 })];
+        {
+            var self = RoomPages(owner, owner);
+            self.Add(Response(owner, 13001, new { status = 0 }));
+            return self;
+        }
 
-        RemovePlayer(request.UserId);
+        var notices = DropForRejoin(request.UserId);
         var player = new Player(request.UserId, request.Platform)
         {
             RoomId = owner.RoomId,
@@ -228,22 +376,15 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
             RoomMembers = owner.RoomMembers,
             SdpData = StringProperty(data.RootElement, "sdpData")
         };
-        player.UserData = JsonSerializer.Serialize(new Dictionary<string, object?>
-        {
-            ["userName"] = StringProperty(data.RootElement, "userName"),
-            ["userRank"] = IntProperty(data.RootElement, "userRank"),
-            ["userRivalRank"] = IntProperty(data.RootElement, "userRivalRank"),
-            ["desiredRole"] = 0,
-            ["desiredStageId"] = 0,
-            ["platform"] = request.Platform
-        });
+        player.UserData = NewUserData(data.RootElement, player);
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
 
-        var output = player.RoomMembers
-            .Select(member => Push(member, 12101, RoomRoster(player)))
-            .ToList();
+        var output = new List<OutgoingCsms>();
+        foreach (var member in player.RoomMembers)
+            output.AddRange(RoomPages(member, player));
         output.Add(Response(player, 13001, new { status = 0 }));
+        output.AddRange(notices);
         return output;
     }
 
@@ -254,14 +395,17 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         using var data = JsonDocument.Parse(request.Data);
         if (data.RootElement.TryGetProperty("sdpData", out _))
             player.SdpData = StringProperty(data.RootElement, "sdpData");
-        if (data.RootElement.TryGetProperty("userData", out _))
-            player.UserData = StringProperty(data.RootElement, "userData");
+        if (data.RootElement.TryGetProperty("userData", out var userData) && userData.ValueKind == JsonValueKind.Object)
+        {
+            // Merge: the client's userData may omit desiredRole/desiredStageId, which 12012 set.
+            foreach (var item in JsonNode.Parse(userData.GetRawText())!.AsObject())
+                player.UserData[item.Key] = item.Value?.DeepClone();
+        }
 
-        return
-        [
-            Push(player, 12101, RoomRoster(player)),
-            Response(player, 13005, new { status = 0 })
-        ];
+        var output = new List<OutgoingCsms> { Response(player, 13005, new { status = 0 }) };
+        output.AddRange(RoomPages(player, player));
+        output.Add(Push(player, 12120, new { roomId = player.RoomId }));
+        return output;
     }
 
     private IReadOnlyList<OutgoingCsms> UpdatePreferences(CsmsPacket request)
@@ -270,125 +414,231 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
         player.LastSeen = DateTimeOffset.UtcNow;
         using var data = JsonDocument.Parse(request.Data);
         player.DesiredRole = IntProperty(data.RootElement, "desiredRole");
-        player.DesiredStageId = IntProperty(data.RootElement, "desiredStageId");
-        using var existing = JsonDocument.Parse(player.UserData);
-        player.UserData = JsonSerializer.Serialize(new Dictionary<string, object?>
-        {
-            ["userName"] = StringProperty(existing.RootElement, "userName"),
-            ["userRank"] = IntProperty(existing.RootElement, "userRank"),
-            ["userRivalRank"] = IntProperty(existing.RootElement, "userRivalRank"),
-            ["desiredRole"] = player.DesiredRole,
-            ["desiredStageId"] = player.DesiredStageId,
-            ["platform"] = player.Platform
-        });
+        var stage = StringProperty(data.RootElement, "desiredStageId");
+        player.DesiredStageId = stage.Length == 0 ? "unselected" : stage;
+        player.UserData["desiredRole"] = player.DesiredRole;
+        player.UserData["desiredStageId"] = player.DesiredStageId;
 
-        return
-        [
-            Push(player, 12101, RoomRoster(player)),
-            Response(player, 13012, new { status = 0 })
-        ];
+        var output = new List<OutgoingCsms> { Response(player, 13012, new { status = 0 }) };
+        output.AddRange(RoomPages(player, player));
+        return output;
     }
 
     private IReadOnlyList<OutgoingCsms> Complete(CsmsPacket request)
     {
         var player = RequiredPlayer(request.UserId);
         player.LastSeen = DateTimeOffset.UtcNow;
+        if (!player.Completed)
+            player.QueuedAt = player.LastSeen;
         player.Completed = true;
+        // 13017, 12118, then the search screen: 12102 lists only this player's party (as in bots mode).
         var output = new List<OutgoingCsms>
         {
-            Push(player, 12101, RoomRoster(player)),
-            Push(player, 12102, BattleRoster(player)),
             Response(player, 13017, new { status = 0, battleRoomId = player.BattleRoomId }),
             Push(player, 12118, new { roomId = player.RoomId })
         };
+        // A repeated 12017 from a player already in a group gets no party-only search pages.
+        if (player.Group is null)
+            output.AddRange(Pages(player, 12102, new JsonObject { ["battleRoomId"] = player.BattleRoomId },
+                player.UserId, player.RoomMembers.Select(Member).ToArray()));
 
-        var completed = _players.Values.Where(x => x.Group is null && x.Completed).ToList();
-        if (completed.Count == RequiredPlayers)
-        {
-            var group = new MatchGroup();
-            foreach (var member in completed)
-                member.Group = group;
-            group.Members.AddRange(completed);
-            output.AddRange(MatchFound(group));
-        }
-
+        output.AddRange(FormMatches(DateTimeOffset.UtcNow));
         return output;
     }
 
-    private IReadOnlyList<OutgoingCsms> MatchFound(MatchGroup group)
+    /// <summary>Forms the matches the fill timer allows (full-size matches form at 12017 already).
+    /// Returns their match-found messages; the caller sends them outside any lock.</summary>
+    public IReadOnlyList<OutgoingCsms> Tick(DateTimeOffset now)
+    {
+        lock (_sync)
+            return FormMatches(now);
+    }
+
+    // The one place that decides when a match forms. Queue = players who sent 12017 and are in no group,
+    // oldest first. 1) MatchSize humans: a full match. 2) FillWithBots, MinHumans reached and the oldest has
+    // waited FillAfterSeconds: the whole queue plus bots. 3) Otherwise wait.
+    private List<OutgoingCsms> FormMatches(DateTimeOffset now)
     {
         var output = new List<OutgoingCsms>();
-        var roles = group.Members.Select((member, index) => new
+        while (true)
         {
-            userId = member.UserId,
-            role = index == 0 ? 0 : 1
-        }).ToArray();
+            var queue = _players.Values.Where(x => x.Group is null && x.Completed)
+                .OrderBy(x => x.QueuedAt).ToList();
+            List<Player> humans;
+            if (queue.Count >= _matchSize)
+                humans = queue.GetRange(0, _matchSize);
+            else if (_fillWithBots && queue.Count >= _minHumans && queue.Count > 0
+                     && (now - queue[0].QueuedAt).TotalSeconds >= _fillAfterSeconds)
+                humans = queue;
+            else
+                return output;
 
-        foreach (var target in group.Members)
+            var group = new MatchGroup(newBattleRoomId?.Invoke() ?? NewId(16));
+            foreach (var member in humans)
+                member.Group = group;
+            group.Members.AddRange(humans);
+            for (var i = 1; i <= _matchSize - humans.Count; i++)
+                group.Bots.Add(BotMember(i));
+            output.AddRange(MatchFound(group));
+        }
+    }
+
+    // Bots-mode member layout (TrialBots(casual: true)): user id BOT{i:D29}, casual role 11 (Survivor).
+    private static JsonObject BotMember(int index)
+    {
+        var userId = $"BOT{index:D29}";
+        var name = $"BOT {index}";
+        var sdp = new JsonObject
         {
-            output.Add(Push(target, 12105, new
+            ["player_level"] = 1,
+            ["p2p_room_id"] = string.Empty,
+            ["p2p_uid"] = userId,
+            ["platform"] = 3,
+            ["pf_uid"] = "0",
+            ["patroller_name"] = "SURVIVOR",
+            ["account_name"] = name,
+            ["able_rematch"] = true,
+            ["prac_update"] = false,
+        };
+        return new JsonObject
+        {
+            ["userId"] = userId,
+            ["userData"] = new JsonObject
+            {
+                ["userName"] = name,
+                ["userRank"] = 1,
+                ["userRivalRank"] = 1,
+                ["desiredRole"] = 11,
+                ["desiredStageId"] = "unselected",
+                ["platform"] = 3,
+            },
+            ["sdpData"] = sdp.ToJsonString(),
+        };
+    }
+
+    // Casual roles: 10 = Raider, 11 = Survivor. Exactly one Raider per match (the client fails with 320001603
+    // otherwise) and the Raider hosts: the first-queued human asking for Raider (desiredRole 0 mod 10), else the
+    // first-queued human (a role list needs a Raider and bots are not in it; revisit in B5/D2).
+    private static Player PickHost(MatchGroup group) =>
+        group.Members.FirstOrDefault(x => x.DesiredRole % 10 == 0) ?? group.Members[0];
+
+    // Live sequence per member: 12102 roster pages, then 12105 after 1.5 s, then 12119 1 s later. The delay sits
+    // on the first message of each step (Delay counts from the previous message in the list). Bots are in the
+    // 12102 roster only, never in the 12105 role list.
+    private IReadOnlyList<OutgoingCsms> MatchFound(MatchGroup group)
+    {
+        var host = PickHost(group);
+        logger?.LogInformation("Casual match {BattleRoomId}: host {HostUserId}, humans {Humans}, bots {Bots}",
+            group.BattleRoomId, SensitiveLog.Id(host.UserId), group.Members.Count, group.Bots.Count);
+        var stage = host.DesiredStageId is "unselected" or "" ? "1000" : host.DesiredStageId;
+        var roles = group.Members.Select(x => new { userId = x.UserId, role = x == host ? 10 : 11 }).ToArray();
+        var roster = group.Members.Select(Member)
+            .Concat(group.Bots.Select(x => (JsonObject)x.DeepClone())).ToArray();
+
+        var output = new List<OutgoingCsms>();
+        foreach (var target in group.Members)
+            output.AddRange(Pages(target, 12102, new JsonObject { ["battleRoomId"] = group.BattleRoomId },
+                host.UserId, roster));
+
+        for (var i = 0; i < group.Members.Count; i++)
+            output.Add(Push(group.Members[i], 12105, new
             {
                 roleList = roles,
-                battleRoomId = target.BattleRoomId,
-                stageId = "1000",
-                patrollerPriorityPoint = 0,
-                rivalPriorityPoint = 0
-            }));
-        }
+                battleRoomId = group.BattleRoomId,
+                stageId = stage,
+                rivalPriorityPoint = 0,
+                patrollerPriorityPoint = 0
+            }) with { Delay = i == 0 ? TimeSpan.FromSeconds(1.5) : default });
 
-        foreach (var keyedMember in group.Members)
-        {
-            var roster = BattleRoster(keyedMember, group.Members);
-            foreach (var target in group.Members)
-                output.Add(Push(target, 12102, roster));
-        }
-
-        foreach (var target in group.Members)
-        {
-            output.Add(Push(target, 12119, new
+        for (var i = 0; i < group.Members.Count; i++)
+            output.Add(Push(group.Members[i], 12119, new
             {
                 connectionRoomId = group.ConnectionRoomId,
                 serverIp = _host,
                 serverPort = _port
-            }));
-        }
+            }) with { Delay = i == 0 ? TimeSpan.FromSeconds(1) : default });
 
+        return output.Select(x => x with { GroupId = group.Id }).ToList();
+    }
+
+    private IReadOnlyList<OutgoingCsms> RoomMemberDataGet(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms> { Response(player, 13004, new { status = 0 }) };
+        output.AddRange(RoomPages(player, player));
         return output;
     }
 
-    private IReadOnlyList<OutgoingCsms> StatusOnly(CsmsPacket request, uint responseSubId)
+    private IReadOnlyList<OutgoingCsms> RoomDataGet(CsmsPacket request) =>
+        [Response(Refresh(request), 13006, new { status = 0, roomData = new { gameRule = 0 } })];
+
+    private IReadOnlyList<OutgoingCsms> RoomOwnerGet(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        return [Response(player, 13008, new { status = 0, roomId = player.RoomId, roomOwnerUserId = player.RoomOwnerId })];
+    }
+
+    // Party kick is out of scope: answered, nothing changes.
+    private IReadOnlyList<OutgoingCsms> Kickout(CsmsPacket request)
+    {
+        logger?.LogInformation("Casual players: 12011 kickout from {UserId} ignored", SensitiveLog.Id(request.UserId));
+        return [Response(Refresh(request), 13011, new { status = 0 })];
+    }
+
+    private IReadOnlyList<OutgoingCsms> Unhandled(CsmsPacket request)
+    {
+        logger?.LogWarning("Casual players: unhandled request {SubId}", request.SubId);
+        return [Response(Refresh(request), request.SubId + 1000, new { status = 0 })];
+    }
+
+    private Player Refresh(CsmsPacket request)
     {
         var player = RequiredPlayer(request.UserId);
         player.LastSeen = DateTimeOffset.UtcNow;
-        return [Response(player, responseSubId, new { status = 0 })];
+        return player;
     }
 
-    private object RoomRoster(Player player) => new
+    private static OutgoingCsms StatusReply(CsmsPacket request) =>
+        new(request.UserId, request.Platform, request.SubId + 1000, "{\"status\":0}", Push: false);
+
+    // The member list of `source`'s room, sent to `target`: one member per message, total = number of
+    // messages, serial = this message (1-based). One 8-member message dropped the live client (330000104).
+    private static List<OutgoingCsms> RoomPages(Player target, Player source) =>
+        Pages(target, 12101, new JsonObject { ["roomId"] = source.RoomId }, source.RoomOwnerId,
+            source.RoomMembers.Select(Member).ToArray());
+
+    private static List<OutgoingCsms> Pages(
+        Player target, uint subId, JsonObject key, string ownerUserId, IReadOnlyList<JsonObject> members)
     {
-        roomId = player.RoomId,
-        roomOwnerUserId = player.RoomOwnerId,
-        roomMemberList = player.RoomMembers.Select(Member).ToArray(),
-        total = player.RoomMembers.Count,
-        serial = ++_serial
+        var output = new List<OutgoingCsms>();
+        var snapshot = members.ToArray();
+        for (var page = 0; page < snapshot.Length; page++)
+        {
+            var body = (JsonObject)key.DeepClone();
+            body["roomOwnerUserId"] = ownerUserId;
+            body["roomMemberList"] = new JsonArray(snapshot[page].DeepClone());
+            body["total"] = snapshot.Length;
+            body["serial"] = page + 1;
+            output.Add(new OutgoingCsms(target.UserId, target.Platform, subId, body.ToJsonString(), Push: true));
+        }
+        return output;
+    }
+
+    private static JsonObject NewUserData(JsonElement data, Player player) => new()
+    {
+        ["userName"] = StringProperty(data, "userName"),
+        ["userRank"] = IntProperty(data, "userRank"),
+        ["userRivalRank"] = IntProperty(data, "userRivalRank"),
+        ["desiredRole"] = player.DesiredRole,
+        ["desiredStageId"] = player.DesiredStageId,
+        ["platform"] = 3
     };
 
-    private object BattleRoster(Player player) => BattleRoster(player,
-        _players.Values.Where(x => x.Group is null && x.Completed).ToList());
-
-    private object BattleRoster(Player player, IReadOnlyCollection<Player> members) => new
+    private static JsonObject Member(Player player) => new()
     {
-        battleRoomId = player.BattleRoomId,
-        roomOwnerUserId = player.UserId,
-        roomMemberList = members.Select(Member).ToArray(),
-        total = members.Count,
-        serial = ++_serial
-    };
-
-    private static object Member(Player player) => new
-    {
-        userId = player.UserId,
-        userData = player.UserData,
-        sdpData = player.SdpData
+        ["userId"] = player.UserId,
+        ["userData"] = player.UserData.DeepClone(),
+        ["sdpData"] = player.SdpData
     };
 
     private static OutgoingCsms Response(Player player, uint subId, object data) =>
@@ -408,6 +658,13 @@ public sealed class MatchmakingCoordinator(IOptions<BreakerOptions> options)
             return;
         player.RoomMembers.Remove(player);
         player.Group?.Members.Remove(player);
+        // The party's owner left: the first remaining member owns the room (every member holds its own copy).
+        if (player.RoomOwnerId == player.UserId && player.RoomMembers.Count > 0)
+        {
+            var owner = player.RoomMembers[0].UserId;
+            foreach (var member in player.RoomMembers)
+                member.RoomOwnerId = owner;
+        }
     }
 
     private static string StringProperty(JsonElement data, string name) =>

@@ -11,12 +11,14 @@ public sealed class SessionKeyRegistry(TimeProvider? clock = null)
     private const int MaxSessions = 4096;
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(15);
 
-    private sealed record Entry(SessionKeys Keys, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt);
+    // UserId: the login token of the HTTP request that got these keys (null = not bound: fixed development keys, or a
+    // request without a resolvable identity). The UDP services reject a game message claiming another user (review I3).
+    private sealed record Entry(SessionKeys Keys, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string? UserId = null);
 
     private readonly ConcurrentDictionary<string, Entry> _keys = new(StringComparer.Ordinal);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
-    public SessionKeys Create()
+    public SessionKeys Create(string? userId = null)
     {
         var now = _clock.GetUtcNow();
         while (_keys.Count >= MaxSessions)
@@ -27,7 +29,7 @@ public sealed class SessionKeyRegistry(TimeProvider? clock = null)
 
         static string Hex() => Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var keys = new SessionKeys(Hex(), Hex(), Hex(), Hex());
-        _keys[keys.Sid] = new Entry(keys, now, now.Add(Lifetime));
+        _keys[keys.Sid] = new Entry(keys, now, now.Add(Lifetime), string.IsNullOrEmpty(userId) ? null : userId);
         return keys;
     }
 
@@ -60,6 +62,10 @@ public sealed class SessionKeyRegistry(TimeProvider? clock = null)
         keys = entry.Keys;
         return true;
     }
+
+    /// <summary>The login token these keys were issued to, or null when they are not bound to a user.</summary>
+    public string? BoundUser(string sid) =>
+        _keys.TryGetValue(sid, out var entry) && entry.ExpiresAt > _clock.GetUtcNow() ? entry.UserId : null;
 
     public bool TryResolve(ReadOnlySpan<byte> sid, out DiarkisKeySet? keys)
     {

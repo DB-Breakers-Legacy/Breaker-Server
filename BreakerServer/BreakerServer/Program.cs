@@ -21,6 +21,10 @@ builder.Services.AddOptions<BreakerOptions>()
         "Breaker:BindAddress must be an IP address (127.0.0.1, this PC's Tailscale IP, or 0.0.0.0 for every interface).")
     .Validate(options => options.CasualMatchmaking.ToLowerInvariant() is "bots" or "players",
         "Breaker:CasualMatchmaking must be \"bots\" or \"players\".")
+    .Validate(options => options.MatchSize is >= 1 and <= 8
+            && options.MinHumans >= 1 && options.MinHumans <= options.MatchSize
+            && double.IsFinite(options.FillAfterSeconds) && options.FillAfterSeconds is >= 0 and <= 86400,
+        "Breaker:MatchSize must be 1-8, Breaker:MinHumans 1-MatchSize, Breaker:FillAfterSeconds 0-86400.")
     .ValidateOnStart();
 builder.Services.AddDbContext<BreakerDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("Breaker") ?? "Data Source=breaker.db"));

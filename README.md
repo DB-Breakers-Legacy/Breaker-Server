@@ -57,6 +57,26 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 #   -> Bin\Release\steam_api64.dll
 ```
 
+### Protect your save before you play
+
+> **Never put your real SteamID in `steam_config.ini`.** Use a made-up one, for example `7656119990000xxxx`.
+> The game picks its save folder from that SteamID. With your real one it would open your real save, and because
+> this server's login id is not the official one, the game treats that save as someone else's and starts character
+> creation over it: your official character can be lost.
+
+- **Back up your saves first:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames`
+  somewhere safe before the first run with this DLL, and again before you update the server.
+- **Server updates can reset characters made on this server.** The login id became 18 digits on 2026-11-30 (the game's
+  P2P session needs numeric ids). A character created on a server from before that change has to go through
+  character creation once more after the update. This only affects saves made with this DLL, under the made-up SteamID.
+- **The DLL guards you too:** at every start it copies `SaveGames` to `Saved\BreakersRevived-save-backups\<date-time>`
+  (newest 10 kept; `save_backup_keep=<n>` changes that, `save_backup=0` turns it off). If `steamid` is a Steam account
+  that has signed in on this PC, it stops with an error before the save is read: the game exits, and the reason is in
+  ``bin\BreakersRevived\BreakersRevived.log``.
+- The DLL never touches Steam: it always runs offline, and without `steam_config.ini` it uses its own made-up default
+  SteamID. Your normal game comes back when you swap the original `steam_api64.dll` back, or with Steam's
+  "Verify integrity of game files".
+
 ### 2. Put the DLL in the game (once per PC)
 
 1. Close the game. Open the game's `bin` folder
@@ -64,7 +84,7 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 2. Rename the original `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and copy
    `Bin\Release\steam_api64.dll` in its place. To play normally again, swap them back.
 3. Copy `steam_config.ini.example` to `bin\BreakersRevived\steam_config.ini`.
-   **Every player needs a different `steamid`** in it. The defaults keep everything on this PC
+   **Every player needs a different, made-up `steamid`** in it, never their real one (see above). The defaults keep everything on this PC
    (`127.0.0.1`), with LAN broadcast off.
 
 ### 3. Start the server
@@ -87,9 +107,22 @@ bot works. Logs: the server window, and `bin\BreakersRevived\Logs\BreakersRevive
 
 What works today: both players connect to one server, log in, reach the lobby and play practice. Casual
 matchmaking fills the room with bots by default, so each player gets their own match. Real-player
-matchmaking exists but **waits for 8 real players** before a match starts; turn it on before starting the
+matchmaking exists and by default **waits for 8 real players** before a match starts (see the settings below); turn it on before starting the
 server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Playing a match with just two
-real players is milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist.
+real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
+Players mode reaches "match found" with test clients; playing a full match with real clients still needs milestones C and E.
+
+Settings for players mode (environment variable form `Breaker__<Name>`, or `appsettings.json`), checked at start-up:
+
+| Setting | Meaning | Default | Valid |
+|---|---|---|---|
+| `MatchSize` | Slots per match | 8 | 1-8 |
+| `MinHumans` | Humans to wait for before bots may fill the match | 1 | 1-`MatchSize` |
+| `FillWithBots` | Fill empty slots with bots (server-side bot members are not yet checked against the real client (B5); host-only bots are milestone D) | `false` | `true`, `false` |
+| `FillAfterSeconds` | How long the oldest queued player waits for more humans before the fill | 30 | 0-86400 |
+
+A match forms as soon as `MatchSize` humans are queued. With `FillWithBots` on, it also forms once at least
+`MinHumans` are queued and the oldest has waited `FillAfterSeconds`; bots take the remaining slots.
 
 1. Both PCs join the same tailnet. Each player runs `tailscale ip -4` and shares the `100.x` address.
 2. Firewall, recommended, in an elevated (Run as Administrator) PowerShell. Host:
@@ -100,7 +133,7 @@ real players is milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\start-breaker-server.ps1 -TailscaleIP <host 100.x>
    ```
-4. Each player edits `bin\BreakersRevived\steam_config.ini` (keep your own, different `steamid`):
+4. Each player edits `bin\BreakersRevived\steam_config.ini` (keep your own, different, made-up `steamid`; never your real one):
    ```ini
    backend_host=<host 100.x>                ; the host uses its own 100.x too
    bind_address=<my 100.x>
