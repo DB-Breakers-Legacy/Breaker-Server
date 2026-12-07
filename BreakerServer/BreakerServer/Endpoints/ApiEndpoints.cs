@@ -134,8 +134,8 @@ public static class ApiEndpoints
             return responses.Respond(new object?[]
             {
                 0,
-                results.Select(x => (object?)(x.Reported
-                    ? new object?[] { x.UserId, 0, 0, ScoreCategories() }
+                results.Select(x => (object?)(x.Scores is { } scores
+                    ? new object?[] { x.UserId, 0, 0, ScoreCategories(scores) }
                     : new object?[] { x.UserId, -1, -1, Array.Empty<object?>() })).ToArray()
             });
         });
@@ -693,9 +693,12 @@ public static class ApiEndpoints
             ApiResponseService responses,
             MatchmakingCoordinator coordinator,
             RequestIdentityResolver identity,
+            IOptions<BreakerOptions> options,
+            ILoggerFactory loggers,
             CancellationToken ct) =>
         {
             var raiderEntries = new List<object?>();
+            var scores = BattleScore.Base;
             object? raw = null;
             try
             {
@@ -713,7 +716,8 @@ public static class ApiEndpoints
             if (raw is not null)
             {
                 var userId = CoordinatorUserId(identity, raw);
-                coordinator.ReportBattleResult(BattleIdArgument(raw), userId);
+                scores = ReadScores(raw, userId, options.Value, loggers.CreateLogger("BreakerServer.BattleResult"));
+                coordinator.ReportBattleResult(BattleIdArgument(raw), userId, scores);
                 if (coordinator.HasActiveBattle(userId))
                     coordinator.CompleteBattle(userId);
             }
@@ -739,7 +743,7 @@ public static class ApiEndpoints
                 new object?[] { 0, 0, 0, 0 },
                 pass,
                 new object?[] { 1, 1, Array.Empty<object?>(), Array.Empty<object?>() },
-                ScoreCategories(),
+                ScoreCategories(scores),
                 new object?[] { 0, 0, 0, 0, "2050-12-31 14:59:59" },
                 raiderEntries.ToArray(),
                 1.0,
@@ -754,11 +758,25 @@ public static class ApiEndpoints
             ? ObjectTree.Text(args[0])
             : string.Empty;
 
-    // A player's score list. Empty, or only "category_zero_reward", makes the game show INVALID BATTLE
-    // (sub_14043C1E0; live run 20261207-022644).
-    // shortcut: every player gets the base entry official results have (category_result 50). The real points are in
-    // battle/result's encrypted argument 4, which the server cannot read yet.
-    private static object?[] ScoreCategories() => [new object?[] { "category_result", 50 }];
+    // battle/result args: [battleId, role (1 = Raider), Raider id, 2, encrypted counts, ...]. Without readable counts the
+    // player gets the base score, never an empty list: empty, or only "category_zero_reward", makes the game show
+    // INVALID BATTLE (sub_14043C1E0; live run 20261207-022644).
+    private static IReadOnlyList<ScoreLine> ReadScores(object? body, string userId, BreakerOptions options, ILogger logger)
+    {
+        var args = ObjectTree.List(body) is { Count: > 1 } parts && parts[1] is not null ? ObjectTree.List(parts[1]) : [];
+        var counts = args.Count > 4
+            ? BattleScore.TryReadCounts(ObjectTree.Text(args[4]), Convert.FromHexString(options.BattleResultKey))
+            : null;
+        var raider = args.Count > 1 && ObjectTree.Text(args[1]) == "1";
+        var scores = counts is null ? BattleScore.Base : BattleScore.Calculate(raider, counts);
+        logger.LogInformation("Battle scores user={UserId} role={Role} source={Source} {Scores}", userId,
+            raider ? "raider" : "survivor", counts is null ? "base" : "game",
+            string.Join(' ', scores.Select(x => $"{x.Category}={x.Points}")));
+        return scores;
+    }
+
+    private static object?[] ScoreCategories(IReadOnlyList<ScoreLine> scores) =>
+        scores.Select(x => (object?)new object?[] { x.Category, x.Points }).ToArray();
 
     // Official tutorial results (breakers tutorial.pcapng, 2026-10-16), one per stage.
     private static object?[] OrientationResult(int stage) => stage switch

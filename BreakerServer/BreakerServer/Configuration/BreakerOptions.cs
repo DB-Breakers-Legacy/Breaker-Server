@@ -54,6 +54,10 @@ public sealed class BreakerOptions
     // Folder of official saves waiting to be imported (<steamId>.json, see OfficialSaveImporter). Empty = off.
     public string ImportDir { get; set; } = string.Empty;
 
+    // The game's AES-128 key for the counts in battle/result, 32 hex digits. Not in this repository: the game file has it
+    // (docs/new-matchmaking-research.md, "E3"). Empty = every player gets the base score.
+    public string BattleResultKey { get; set; } = string.Empty;
+
     public string DiarkisIvKey { get; set; } = string.Empty;
     public string DiarkisAesKey { get; set; } = string.Empty;
     public string DiarkisSidKey { get; set; } = string.Empty;
