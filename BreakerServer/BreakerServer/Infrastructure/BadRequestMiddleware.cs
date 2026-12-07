@@ -18,14 +18,20 @@ public sealed class BadRequestMiddleware(
 
             logger.LogDebug(ex, "Rejected malformed request");
             context.Response.Clear();
-            context.Response.StatusCode = ex is BadHttpRequestException badRequest
-                ? badRequest.StatusCode
-                : StatusCodes.Status400BadRequest;
+            context.Response.StatusCode = StatusOf(ex);
             await context.Response.WriteAsJsonAsync(
                 new { error = "The request body is invalid." },
                 context.RequestAborted);
         }
     }
+
+    /// <summary>The status the client gets when a request ends in this exception.</summary>
+    public static int StatusOf(Exception ex) => ex switch
+    {
+        BadHttpRequestException badRequest => badRequest.StatusCode,
+        _ when IsBadRequest(ex) => StatusCodes.Status400BadRequest,
+        _ => StatusCodes.Status500InternalServerError
+    };
 
     private static bool IsBadRequest(Exception ex) => ex is
         BadHttpRequestException or
