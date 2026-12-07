@@ -115,26 +115,21 @@ internal static class ConnectionFlow
         }));
 
     /// <summary>The end of a match, in the live order; returns how many CompleteBattle calls step 3 made.
-    /// 1. battle/start for each user (C0 tested the HTTP mapping); with <paramref name="closeMatching"/> its matching
-    ///    client then closes (FIN), as the live client did (run 20261129-224706). Without it the matching session stays
-    ///    open, as during a 7-minute match.
+    /// 1. battle/start from the host only, as live (run 20261207-022644; C0 tested the HTTP mapping). The matching
+    ///    clients picked by <paramref name="closeMatching"/> then close (FIN). Live, the host's did and the
+    ///    Survivor's FIN never reached the server.
     /// 2. Every session reports 22002, then every session checks 22005: all n finished.
     /// 3. battle/result: CompleteBattle when the user still has an active battle (as ApiEndpoints does).
     /// 4. Every session sends RoomLeave (cmd 102, version 1) twice, with the live bodies; both are answered status 1.
     /// 5. Every session closes (FIN).</summary>
-    public static async Task<int> FinishAsync(HarnessServer server, HarnessMatch match, bool closeMatching)
+    public static async Task<int> FinishAsync(HarnessServer server, HarnessMatch match, Func<GameClient, bool> closeMatching)
     {
-        for (var i = 0; i < match.Sessions.Count; i++)
-        {
-            server.Coordinator.StartBattle(match.Sessions[i].UserId, match.HostUserId);
-            if (closeMatching)
-                await match.Matching[i].FinAsync();
-        }
-        if (closeMatching)
-        {
-            for (var i = 0; i < 40 && server.Coordinator.PlayerCount != 0; i++)
-                await Task.Delay(50);
-        }
+        server.Coordinator.StartBattle(match.HostUserId, match.HostUserId);
+        var closing = match.Matching.Where(closeMatching).ToList();
+        foreach (var client in closing)
+            await client.FinAsync();
+        for (var i = 0; i < 40 && server.Coordinator.PlayerCount != match.Matching.Count - closing.Count; i++)
+            await Task.Delay(50);
 
         await Task.WhenAll(match.Sessions.Select(s => ReportBattleFinishAsync(s, match)));
         foreach (var list in await Task.WhenAll(match.Sessions.Select(CheckBattleFinishAsync)))

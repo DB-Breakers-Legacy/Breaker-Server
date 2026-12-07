@@ -859,7 +859,7 @@ public sealed class CasualMatchmakingHarnessTests
         using var m1 = await ConnectionFlow.AllJoinedAsync(server, n);
         await ConnectionFlow.ExchangeSdpAsync(m1);
 
-        Assert.Equal(0, await ConnectionFlow.FinishAsync(server, m1, closeMatching: true));
+        Assert.Equal(0, await ConnectionFlow.FinishAsync(server, m1, closeMatching: _ => true));
 
         await PollAsync(() => server.ConnectionRooms.RoomCount == 0 && server.ConnectionRooms.MemberCount == 0
             && server.Coordinator.PlayerCount == 0);
@@ -885,7 +885,7 @@ public sealed class CasualMatchmakingHarnessTests
         await using var server = await HarnessServer.StartAsync("players", o => o.MatchSize = 2);
         using var m = await ConnectionFlow.AllJoinedAsync(server, 2);
 
-        Assert.Equal(2, await ConnectionFlow.FinishAsync(server, m, closeMatching: false));
+        Assert.Equal(2, await ConnectionFlow.FinishAsync(server, m, closeMatching: _ => false));
         Assert.Equal(0, server.Coordinator.PlayerCount);
         await PollAsync(() => server.ConnectionRooms.RoomCount == 0);
         Assert.Equal(0, server.ConnectionRooms.RoomCount);

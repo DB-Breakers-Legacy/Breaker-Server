@@ -441,14 +441,16 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
             },
             client);
         Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        // Only the host sends battle/start (live run 20261207-022644): it starts the battle for every member.
         Assert.True(coordinator.HasActiveBattle(tokenA));
-        Assert.False(coordinator.HasActiveBattle(tokenB));
+        Assert.True(coordinator.HasActiveBattle(tokenB));
 
         using var result = await Post(
             "/dbtb-prd/LALALALALA/025348/api/battle/result", AuthenticatedBody(tokenA), client);
         Assert.Equal(HttpStatusCode.OK, result.StatusCode);
         Assert.False(coordinator.HasActiveBattle(tokenA));
         Assert.False(coordinator.HasConnectionRoom(tokenA));
+        Assert.True(coordinator.HasActiveBattle(tokenB));
     }
 
     // 12000 (create a party room) then 12017 (begin matchmaking), as the client sends them.

@@ -178,6 +178,8 @@ public sealed class MatchmakingCoordinator(
         }
     }
 
+    /// <summary>battle/start. The live game sends it from the host only (run 20261207-022644), so it starts the battle
+    /// for every member: from here on a member who leaves or closes a session does not cancel the match.</summary>
     public string StartBattle(string userId, string leader)
     {
         lock (_sync)
@@ -188,7 +190,8 @@ public sealed class MatchmakingCoordinator(
             if (!_activeBattles.TryGetValue(userId, out var battleId))
             {
                 battleId = $"{leader}_{DateTimeOffset.Now:yyyyMMddHHmmss}";
-                _activeBattles[userId] = battleId;
+                foreach (var member in _players[userId].Group!.Members)
+                    _activeBattles.TryAdd(member.UserId, battleId);
             }
             return battleId;
         }
