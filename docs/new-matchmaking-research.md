@@ -1021,9 +1021,12 @@ before the connect, so the waiting HTTP call does not stop the thread from endin
 **First lobby after a match.** The game opens the Manual (Practice Mode pages) over the Raider's role selection; Esc closes
 it. Both clients then queued and the second match started (runs `20261207-074523`, `-080957`, `-083434`).
 
-**Open: cancelling matchmaking hangs.** Raider, alone in the queue, key 1, OK: the game sends 12026, gets
-13026 `{status:0}` and stays on "Connecting..." (matching module +0x8C0 = 9; still there after 38 s, then the game was
-closed). It probably waits for a push we don't send; not traced yet.
+**Cancelling matchmaking.** Key 1 and OK send 12026 and set the matching module's step (+0x8C0) to 9. The cancel task
+(`sub_140812700`) ends only when it has 13026 (+0x2D) and either a 12116 whose `cancelPrivateRoomId` is the player's own
+room (+0x2C, `sub_140812570`) or 13026 status 10024 (+0x2E). With 13026 alone the game stayed on "Connecting...". The
+entries of `cancelPrivateRoomMemberList` are `{"userId": "..."}` objects (reader `sub_14079F990`); a plain digit string is
+parsed as a JSON number, and looking up "userId" in it is an access violation at 0x1403621CA. Live with both fixed: the
+Raider goes back to the role selection, the Survivor to its room.
 
 **Log trap.** Until f0962e1 a request that threw was logged as `-> 200`, although the client got 400 or 500. Older logs
 cannot be used to show that an HTTP call succeeded.
