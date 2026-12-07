@@ -293,13 +293,7 @@ public sealed class MatchmakingCoordinator(
             group.Members.Remove(member);
             member.Group = null;
             member.Completed = false;
-            output.Add(Push(member, 12116, new
-            {
-                status = 0,
-                battleRoomId = group.BattleRoomId,
-                cancelPrivateRoomId = leaver.RoomId,
-                cancelPrivateRoomMemberList = new[] { leaver.UserId }
-            }));
+            output.Add(CancelNotice(member, group.BattleRoomId, leaver));
         }
         return output;
     }
@@ -319,17 +313,31 @@ public sealed class MatchmakingCoordinator(
     }
 
     // 12026: leave the queue but stay in the party room. In a formed match this dissolves it like a leave.
+    // The canceller gets a 12116 too: the game stays on "Connecting..." until it has both 13026 and a 12116 whose
+    // cancelPrivateRoomId is its own room (FUN_140812700, FUN_140812570; live 2026-12-07).
     private IReadOnlyList<OutgoingCsms> CancelMatching(CsmsPacket request)
     {
         var player = Refresh(request);
-        var output = new List<OutgoingCsms>();
+        var output = new List<OutgoingCsms> { Response(player, 13026, new { status = 0 }) };
+        var battleRoomId = player.Group?.BattleRoomId ?? player.BattleRoomId;
         if (!_activeBattles.ContainsKey(player.UserId) && player.Group is { } group)
             output.AddRange(Dissolve(group, player));
         if (player.Group is null)
+        {
             player.Completed = false;
-        output.Insert(0, Response(player, 13026, new { status = 0 }));
+            output.Add(CancelNotice(player, battleRoomId, player));
+        }
         return output;
     }
+
+    private static OutgoingCsms CancelNotice(Player target, string battleRoomId, Player canceller) =>
+        Push(target, 12116, new
+        {
+            status = 0,
+            battleRoomId,
+            cancelPrivateRoomId = canceller.RoomId,
+            cancelPrivateRoomMemberList = new[] { canceller.UserId }
+        });
 
     public void Expire(DateTimeOffset now)
     {
