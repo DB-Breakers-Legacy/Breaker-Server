@@ -45,10 +45,11 @@ public sealed class AccountTokenService
     }
 
     // Several servers (or test hosts) can start at once in one folder. The file is written to a temp name and renamed
-    // into place, so nobody reads it half-written; when two create it at the same moment, the rename of the second
-    // fails and it reads the first one's secret. Reads are retried while another process holds the file (Windows
-    // reports that as an IOException). A file shorter than 32 bytes is replaced, as before. (CI flake 2026-11-30:
-    // user/auth answered 500 when two test hosts raced on this file.)
+    // into place, so nobody reads it half-written. Only the holder of the .lock file creates it: File.Move without
+    // overwrite did not stop two servers on Linux from each keeping their own secret (2026-12-07). The lock file stays
+    // (deleting it would reopen the race); the OS releases the lock when a process dies. Reads and the lock are retried
+    // while another process holds the file (an IOException). A file shorter than 32 bytes is replaced, as before.
+    // (CI flake 2026-11-30: user/auth answered 500 when two test hosts raced on this file.)
     private static byte[] LoadOrCreateSecret(string path)
     {
         for (var attempt = 0; attempt < 40; attempt++)
@@ -68,6 +69,10 @@ public sealed class AccountTokenService
                     }
                     replaceShortFile = true;
                 }
+
+                using var creating = new FileStream($"{path}.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                if (File.Exists(path) && new FileInfo(path).Length >= 32)
+                    continue;   // another server created it while this one waited for the lock
 
                 var secret = RandomNumberGenerator.GetBytes(32);
                 var temp = $"{path}.{Guid.NewGuid():N}.tmp";

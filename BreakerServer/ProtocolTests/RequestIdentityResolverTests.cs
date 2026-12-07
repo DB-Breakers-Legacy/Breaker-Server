@@ -13,20 +13,24 @@ public sealed class RequestIdentityResolverTests
     {
         // Two hosts creating account-token-secret.key at the same moment must end up with one secret, and nobody may
         // read it half-written (CI flake 2026-11-30: user/auth answered 500 when two test hosts raced on the file).
-        var dir = Directory.CreateTempSubdirectory("breaker-secret-").FullName;
-        try
+        // 50 rounds: a single one caught two hosts with different secrets only now and then (2026-12-07).
+        for (var round = 0; round < 50; round++)
         {
-            var environment = new FolderHostEnvironment(dir);
-            var services = await Task.WhenAll(Enumerable.Range(0, 16)
-                .Select(_ => Task.Run(() => new AccountTokenService(environment))));
+            var dir = Directory.CreateTempSubdirectory("breaker-secret-").FullName;
+            try
+            {
+                var environment = new FolderHostEnvironment(dir);
+                var services = await Task.WhenAll(Enumerable.Range(0, 16)
+                    .Select(_ => Task.Run(() => new AccountTokenService(environment))));
 
-            Assert.Single(services.Select(x => x.TokenFor(76561199900000001)).Distinct());
-            Assert.Equal(32, File.ReadAllBytes(Path.Combine(dir, AccountTokenService.SecretFileName)).Length);
-            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
-        }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
+                Assert.Single(services.Select(x => x.TokenFor(76561199900000001)).Distinct());
+                Assert.Equal(32, File.ReadAllBytes(Path.Combine(dir, AccountTokenService.SecretFileName)).Length);
+                Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
         }
     }
 
