@@ -11,6 +11,7 @@ namespace BreakerServer.Endpoints;
 public static class ApiEndpoints
 {
     private const int AdjustmentDataVersion = 2;
+    private static readonly TimeSpan MatchingReconnectGrace = TimeSpan.FromMilliseconds(500);
 
     public static IEndpointRouteBuilder MapBreakerApi(this IEndpointRouteBuilder app)
     {
@@ -390,6 +391,12 @@ public static class ApiEndpoints
             // The keys are bound to the caller's login token, so the UDP listener can reject game messages that claim
             // another user (review I3). A request without a resolvable identity gets unbound keys, as before.
             var owner = await TryCoordinatorUserIdAsync(request, identity, ct);
+            // The game connects as soon as this answer is in, but gives up at once while the thread of its previous
+            // matching connection still runs: 65-200 ms after it hung up (FUN_1405958a0, live 2026-12-07). After a match
+            // the Raider's game hangs up and reconnects twice in a row, and a fast answer lost that race:
+            // "NETWORK CONNECTION ERROR", back to the title.
+            // shortcut: a fixed wait; the server can't see when that thread has ended.
+            await Task.Delay(MatchingReconnectGrace, ct);
             // Fresh key set per session (as the official server and the Python reference do), registered so
             // the matching UDP listener can find it by SID. Wire order: SID, AES key, IV, HMAC key.
             // If all four Diarkis keys are configured, that fixed set is used instead (development override).

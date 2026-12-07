@@ -550,6 +550,16 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     }
 
     [Fact]
+    public async Task MatchingServerInfoIsNotAnsweredBeforeTheClientsOldConnectionIsGone()
+    {
+        // Live 2026-12-07: the Raider's game reconnects twice in half a second after a match. It refuses to connect
+        // while its old connection's thread runs (65-200 ms), so a faster answer ends in NETWORK CONNECTION ERROR.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await ReadMatchingHandout();
+        Assert.True(clock.ElapsedMilliseconds >= 400, $"answered after {clock.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
     public async Task ConfiguredFixedKeysAreHandedOutInClientOrderAndRegistered()
     {
         // Development override: with all four Diarkis keys configured (IV=01.., AES=02.., SID=03.., HMAC=04..)
