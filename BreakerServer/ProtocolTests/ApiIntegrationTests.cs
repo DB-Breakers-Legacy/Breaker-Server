@@ -453,6 +453,66 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         Assert.True(coordinator.HasActiveBattle(tokenB));
     }
 
+    // Field 6 is the player's own score list. The game shows INVALID BATTLE when it is empty or holds only
+    // "category_zero_reward" (sub_14043C1E0, read at reply +0x1E8; live run 20261207-022644).
+    [Fact]
+    public async Task BattleResult_HasAScoreCategory_SoTheGameAcceptsTheBattle()
+    {
+        var token = await Authenticate(76561198000000303, 76561198000000303);
+        using var response = await Post("/dbtb-prd/025348/api/battle/result", AuthenticatedBody(token));
+        var reply = ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1], 11);
+
+        var names = ObjectTree.List(reply[6]).Select(x => ObjectTree.Text(ObjectTree.List(x, 2)[0])).ToArray();
+        Assert.Contains(names, x => x.Length > 0 && x != "category_zero_reward");
+    }
+
+    // Official shape: [0, [[userId, 0, 0, [[category, points], ...]], ...]], one entry per member, and
+    // [userId, -1, -1, []] until that member's battle/result arrived (the game then asks again). The host's matching
+    // session is closed by then (live), so the list must not depend on the caller's matchmaking state.
+    [Fact]
+    public async Task MemberResults_ListEveryMember_AndFillInAsResultsArrive()
+    {
+        using var factory = new TwoPlayerMatchApiFactory();
+        using var client = factory.CreateClient();
+        var coordinator = factory.Services.GetRequiredService<BreakerServer.Services.MatchmakingCoordinator>();
+        var host = await Authenticate(76561198000000304, 76561198000000304, client);
+        var survivor = await Authenticate(76561198000000305, 76561198000000305, client);
+        var outsider = await Authenticate(76561198000000306, 76561198000000306, client);
+        QueueCasual(coordinator, host);
+        QueueCasual(coordinator, survivor);
+
+        using var started = await Post("/dbtb-prd/025348/api/battle/start",
+            Body(host, 0, new object?[] { host, survivor }), client);
+        var battleId = ObjectTree.Text(ObjectTree.List(ObjectTree.List(await ReadResponse(started))[1])[1]);
+        coordinator.RemoveSession(host);
+
+        using var survivorResult = await Post("/dbtb-prd/025348/api/battle/result", Body(survivor, battleId, 0, 0, 2), client);
+        Assert.Equal(HttpStatusCode.OK, survivorResult.StatusCode);
+        Assert.Equal([(host, -1, 0), (survivor, 0, 1)], await Results(host));
+        Assert.Equal([(host, -1, 0), (survivor, 0, 1)], await Results(survivor));
+
+        using var hostResult = await Post("/dbtb-prd/025348/api/battle/result", Body(host, battleId, 1, 100, 2), client);
+        Assert.Equal(HttpStatusCode.OK, hostResult.StatusCode);
+        Assert.Equal([(host, 0, 1), (survivor, 0, 1)], await Results(survivor));
+
+        // The ids are login tokens: only members of the battle get them.
+        Assert.Empty(await Results(outsider));
+
+        static object?[] Body(string token, params object?[] args) =>
+            [new Dictionary<string, object?> { ["userId"] = token }, args];
+
+        async Task<(string UserId, int State, int Categories)[]> Results(string token)
+        {
+            using var response = await Post("/dbtb-prd/025348/api/battle/get_battle_member_result_list", Body(token, battleId), client);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var reply = ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1], 2);
+            Assert.Equal(0, ObjectTree.Int32(reply[0]));
+            return ObjectTree.List(reply[1]).Select(x => ObjectTree.List(x, 4))
+                .Select(x => (ObjectTree.Text(x[0]), ObjectTree.Int32(x[1]), ObjectTree.List(x[3]).Count))
+                .ToArray();
+        }
+    }
+
     // 12000 (create a party room) then 12017 (begin matchmaking), as the client sends them.
     private static void QueueCasual(BreakerServer.Services.MatchmakingCoordinator coordinator, string userId)
     {

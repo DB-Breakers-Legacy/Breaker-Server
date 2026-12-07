@@ -66,6 +66,12 @@ public sealed class MatchmakingCoordinator(
     private readonly object _sync = new();
     private readonly Dictionary<string, Player> _players = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _activeBattles = new(StringComparer.Ordinal);
+    // battleId -> members in group order and whose battle/result arrived. Kept apart from _players: the result
+    // screens ask after the host's matching session closed and after each player's battle completed.
+    private readonly Dictionary<string, BattleResults> _battleResults = new(StringComparer.Ordinal);
+    private static readonly TimeSpan BattleResultsLifetime = TimeSpan.FromHours(1);
+
+    private sealed record BattleResults(DateTimeOffset StartedAt, string[] Members, HashSet<string> Reported);
 
     public int QueueCount
     {
@@ -190,10 +196,38 @@ public sealed class MatchmakingCoordinator(
             if (!_activeBattles.TryGetValue(userId, out var battleId))
             {
                 battleId = $"{leader}_{DateTimeOffset.Now:yyyyMMddHHmmss}";
-                foreach (var member in _players[userId].Group!.Members)
-                    _activeBattles.TryAdd(member.UserId, battleId);
+                var members = _players[userId].Group!.Members.Select(x => x.UserId).ToArray();
+                foreach (var member in members)
+                    _activeBattles.TryAdd(member, battleId);
+
+                var now = DateTimeOffset.UtcNow;
+                foreach (var old in _battleResults.Where(x => now - x.Value.StartedAt > BattleResultsLifetime).ToArray())
+                    _battleResults.Remove(old.Key);
+                _battleResults[battleId] = new BattleResults(now, members, []);
             }
             return battleId;
+        }
+    }
+
+    /// <summary>The user's battle/result arrived. Ignored for an unknown battle or a user who was not in it.</summary>
+    public void ReportBattleResult(string battleId, string userId)
+    {
+        lock (_sync)
+        {
+            if (_battleResults.TryGetValue(battleId, out var battle) && battle.Members.Contains(userId))
+                battle.Reported.Add(userId);
+        }
+    }
+
+    /// <summary>Every member of the battle and whether their battle/result arrived. Empty for an unknown battle or a
+    /// user who was not in it (the ids are login tokens, so only members may see them).</summary>
+    public IReadOnlyList<(string UserId, bool Reported)> GetBattleResults(string battleId, string userId)
+    {
+        lock (_sync)
+        {
+            return _battleResults.TryGetValue(battleId, out var battle) && battle.Members.Contains(userId)
+                ? battle.Members.Select(x => (x, battle.Reported.Contains(x))).ToArray()
+                : [];
         }
     }
 
