@@ -110,7 +110,7 @@ matchmaking fills the room with bots by default, so each player gets their own m
 matchmaking exists and by default **waits for 8 real players** before a match starts (see the settings below); turn it on before starting the
 server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Playing a match with just two
 real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
-Players mode reaches "match found" with test clients; playing a full match with real clients still needs milestones C and E.
+Two real game clients can play a full match over Tailscale, see their results and queue again; more than two players is not tested yet.
 
 Match scores: set `$env:Breaker__BattleResultKey` to the game's key (32 hexadecimal characters; where it is:
 `docs/new-matchmaking-research.md`, "Scores (E3)"). Without it every player gets the same base score.
