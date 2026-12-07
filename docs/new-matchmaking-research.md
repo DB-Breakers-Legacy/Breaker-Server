@@ -971,6 +971,63 @@ vm2's SURVIVOR marker, vm2 in West City with the Raider's health bar. The server
 before the battle: gameplay ran peer to peer over Tailscale. That run still had the proactive 127 experiment on;
 run `20261130-152832` passed every rung 3/3 with it, and run `20261130-154658` passed with it OFF: the client sends
 its own 127 and the server's normal 127 push is enough, so both experiments (101 member join, proactive 127) are removed.
+### 2026-12-07 - E1: the end of a match, the results and the way back to the queue
+
+Runs `20261207-014934` (both players idle) and `20261207-022644` (first match played to its end: 15:00 clock, both
+results sent). Function addresses are game Ver.1.9.1.002.
+
+**Idle players.** After about 2 minutes without input the game itself removes the player: 22003 (ReportAFK), then
+dialog 320572500 "You remained idle for too long", and no `battle/result`. The server's `{status:0}` at 23003 is
+accepted and does not prevent it. Automated clients have to move.
+
+**Order at the end.** Host: `battle/start`, then FIN on its matching session. At the end each client sends 22002, then
+`battle/result`, then polls `battle/get_battle_member_result_list` about once a second for up to 10 s, then RoomLeave
+twice and FIN on the session listener. It then asks for the matching server again and, with no input in between, sends
+12001 with its old roomId and an empty roomKey. The Survivor's matching FIN never reached the server, so its old
+session stayed open for the whole match.
+
+**INVALID BATTLE** comes from our `battle/result` reply, not from the member list. `sub_140437B10` sets the flag (+0x6B2)
+when `sub_14043C1E0` finds reply field 6 (the player's own score list, reply +0x1E8) empty or holding only
+`category_zero_reward`; `sub_140437500` then shows the message. We sent an empty list.
+
+**Member results.** Args `[battleId]`; official reply `[0, [[userId, 0, 0, [[category, points], ...]], ...]]`, one entry
+per member. `[userId, -1, -1, []]` also occurs. `sub_14043E7C0` keeps asking while a member has no categories, and after
+10 s marks that member as having no result, so the -1 entry works as "not in yet". The real points are in the encrypted
+argument 4 of `battle/result`; the server cannot read them yet and gives everyone `category_result` 50.
+
+**Error 320422601 after the match.** The 13001 reader (`sub_140795BB0`) rejects a status 0 without `roomId`, `roomKey`
+and `roomData`; we sent only `{status:0}`. 2601 is created in one place, `sub_14080D010`: the game dropped its matching
+connection, tried to reconnect and failed. Both clients acknowledged the bare 13001, asked for the matching server and
+closed the session. The step from the rejected reply to the reconnect was not traced.
+
+Runs `20261207-032541` and `20261207-040716` (both played to the end; results accepted, both clients back in their rooms;
+the Survivor queued again in the second, the Raider got NETWORK CONNECTION ERROR in both).
+
+**A Raider has no waiting room.** Choosing Raider creates the room and starts matchmaking without a further key. The
+matching module keeps the choice in +0x95C (2 = Raider, 3 = Survivor, both seen live) and `sub_140804A40` then sets
++0x961, "drop the room" (live: 1 for the Raider, 0 for the Survivor). After a match the lobby setup (`sub_140675B90`,
+state +0x314) rejoins the room (0x13), and at 0x15 leaves it again when +0x961 is set: 12001, 12012, 12002. The Raider
+ends in the plain lobby and has to choose its role again; the Survivor stays in its room.
+
+**NETWORK CONNECTION ERROR after the Raider's match.** Leaving a room makes the game close and reopen its matching
+connection two or three times in a row. `sub_1405958A0` refuses to connect while the thread of the old connection still
+runs (finished flag +0x49), and the lobby shows the dialog when the connection is not up at 0x16. The thread ends
+65-213 ms after the disconnect; our `get_diarkis_matching_server_info` answer was there in about 50 ms. de8b834 holds that
+answer for 500 ms. Live, leaving a room from the menu: the thread ended 90, 213 and 119 ms after the request, each time
+before the connect, so the waiting HTTP call does not stop the thread from ending. At the end of a match (run
+`20261207-071656` and the three E1 runs) the error is gone; over the E1 runs' 21 reconnects the thread ended after at most
+121 ms and the earliest connect came at 557 ms.
+
+**First lobby after a match.** The game opens the Manual (Practice Mode pages) over the Raider's role selection; Esc closes
+it. Both clients then queued and the second match started (runs `20261207-074523`, `-080957`, `-083434`).
+
+**Open: cancelling matchmaking hangs.** Raider, alone in the queue, key 1, OK: the game sends 12026, gets
+13026 `{status:0}` and stays on "Connecting..." (matching module +0x8C0 = 9; still there after 38 s, then the game was
+closed). It probably waits for a push we don't send; not traced yet.
+
+**Log trap.** Until f0962e1 a request that threw was logged as `-> 200`, although the client got 400 or 500. Older logs
+cannot be used to show that an HTTP call succeeded.
+
 ## Next update checklist
 
 - [x] Record the build/test/format result on merged PR #5; build and tests pass,
