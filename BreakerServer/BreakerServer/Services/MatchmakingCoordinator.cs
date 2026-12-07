@@ -340,53 +340,57 @@ public sealed class MatchmakingCoordinator(
 
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
-        // The bots-mode 13000 body; the member list follows on the role request.
-        var created = new List<OutgoingCsms>
-        {
-            Response(player, 13000, new
-            {
-                status = 0,
-                roomId = player.RoomId,
-                roomKey = "0000",
-                roomData = new { gameRule },
-                rivalBot = 1,
-                normalRule = 1,
-                coolDown = 1
-            })
-        };
+        // The member list follows on the role request.
+        var created = new List<OutgoingCsms> { RoomEntered(player, 13000, gameRule) };
         created.AddRange(notices);
         return created;
     }
 
+    // The 13000/13001 body (as in bots mode). The client's 13001 reader (sub_140795BB0) rejects a status 0 without
+    // roomId, roomKey and roomData; live, the client then dropped the matching server (error 320422601).
+    private static OutgoingCsms RoomEntered(Player player, uint subId, int gameRule) =>
+        Response(player, subId, new
+        {
+            status = 0,
+            roomId = player.RoomId,
+            roomKey = "0000",
+            roomData = new { gameRule },
+            rivalBot = 1,
+            normalRule = 1,
+            coolDown = 1
+        });
+
+    // 12001: join someone's party room, or come back to your own. After a match the game rejoins its old room by
+    // itself (live run 20261207-022644), and by then that room is gone (the host's matching session closed at battle
+    // start) or still holds the finished match. So a room nobody else is in is made anew under the same id.
+    // shortcut: joining a friend's room that no longer exists also gives you a room of your own, not an error.
     private IReadOnlyList<OutgoingCsms> Join(CsmsPacket request)
     {
         using var data = JsonDocument.Parse(request.Data);
         var roomId = StringProperty(data.RootElement, "roomId");
-        var owner = _players.Values.FirstOrDefault(x => x.RoomId == roomId)
-            ?? throw new InvalidDataException("The requested matchmaking room does not exist.");
-        if (owner.UserId == request.UserId)
-        {
-            var self = RoomPages(owner, owner);
-            self.Add(Response(owner, 13001, new { status = 0 }));
-            return self;
-        }
-
-        var notices = DropForRejoin(request.UserId);
+        if (roomId.Length == 0)
+            throw new InvalidDataException("A room join needs a roomId.");
         var player = new Player(request.UserId, request.Platform)
         {
-            RoomId = owner.RoomId,
-            RoomOwnerId = owner.RoomOwnerId,
-            RoomMembers = owner.RoomMembers,
+            RoomId = roomId,
             SdpData = StringProperty(data.RootElement, "sdpData")
         };
         player.UserData = NewUserData(data.RootElement, player);
+
+        // Only after the body parsed, as in Create.
+        var notices = DropForRejoin(request.UserId);
+        if (_players.Values.FirstOrDefault(x => x.RoomId == roomId) is { } roommate)
+        {
+            player.RoomOwnerId = roommate.RoomOwnerId;
+            player.RoomMembers = roommate.RoomMembers;
+        }
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
 
         var output = new List<OutgoingCsms>();
         foreach (var member in player.RoomMembers)
             output.AddRange(RoomPages(member, player));
-        output.Add(Response(player, 13001, new { status = 0 }));
+        output.Add(RoomEntered(player, 13001, gameRule: 0));   // 12001 carries no gameRule; casual is 0
         output.AddRange(notices);
         return output;
     }
