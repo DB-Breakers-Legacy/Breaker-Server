@@ -31,7 +31,7 @@ Update it in the same commit as the work, never "later":
 | B. Real-player queue (server) | done (server, synthetic clients; real-client check in E1) | 2026-11-29 |
 | C. Shared connection room (server) | done (server, synthetic clients; real-client check in E1) | 2026-11-30 |
 | D. Bots (DLL) - post-MVP | parked: human-only MVP (decision 2026-11-30); bots stay a testing/debugging option (casual_bots, bots-solo); D1 static pass: host-only bots LIKELY don't sync | 2026-11-30 |
-| E. MVP-1: 2 humans, no bots | done (E1: full match, results, requeue, 3/3 with automated clients over Tailscale; E2: cancelling works); follow-ups E3-E6, E8 open | 2026-12-07 |
+| E. MVP-1: 2 humans, no bots | done (E1: full match, results, requeue, 3/3 with automated clients over Tailscale; E2: cancelling works; E3: real scores); follow-ups E4-E6, E8, E9 open | 2026-12-07 |
 | F. MVP: 4 humans, no bots | not started | 2026-11-30 |
 | G. 1.0: up to 8 humans | not started | 2026-11-29 |
 | H. Harness additions | in progress | 2026-11-29 |
@@ -141,7 +141,8 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
     - [x] NETWORK CONNECTION ERROR for the Raider after the match: our answer was faster than the game closes its old connection - de8b834; 4 of 4 full matches without it (2 of 2 with it before)
     - [x] E2 cancelling matchmaking hung on "Connecting...": the game also waits for a 12116 for its own room, and crashed on our member list (plain ids instead of `{userId}` objects) - done 2026-12-07, b8a111d + be7a3eb, live 3/3 Raider, 2/2 Survivor, `F:\sandbox\runs\probe-cancel2`
     - [ ] E8 live check: one player leaves a found match before the battle. The other gets 12116 (its old format would have crashed the game); the server puts that player back in its room, but the game ignores a 12116 for another room in `sub_140803190`, so it may keep searching while the server no longer counts it. Check together with C5
-    - [ ] E3 real scores: they are in the encrypted argument 4 of `battle/result`; today everyone gets `category_result` 50
+    - [x] E3 real scores from the counts the game sends (`BattleScore`; needs the setting `Breaker:BattleResultKey`) - done 2026-12-07, 75dfc5d: 3 official Survivor results reproduced exactly; live, the medals on both result screens match the points (`F:\sandbox\runs\scores-live`). Raider points: from the game's table and one official list, no official Raider counts to compare
+    - [ ] E9 match rewards: XP, level, Zeny and season pass in the `battle/result` reply are still fixed values, nothing is saved
     - [ ] E4 the server keeps resending to matching sessions whose client is gone
     - [ ] E5 the lobby's news image answers 500 (image missing from our build output)
     - [ ] E6 the game crashes in `ucrtbase.dll` when the harness closes it with Alt+F4 (every full run so far; the results are in by then)

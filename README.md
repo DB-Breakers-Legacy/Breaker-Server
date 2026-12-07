@@ -112,6 +112,9 @@ server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Play
 real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
 Players mode reaches "match found" with test clients; playing a full match with real clients still needs milestones C and E.
 
+Match scores: set `$env:Breaker__BattleResultKey` to the game's key (32 hexadecimal characters; where it is:
+`docs/new-matchmaking-research.md`, "Scores (E3)"). Without it every player gets the same base score.
+
 Settings for players mode (environment variable form `Breaker__<Name>`, or `appsettings.json`), checked at start-up:
 
 | Setting | Meaning | Default | Valid |

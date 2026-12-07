@@ -992,8 +992,20 @@ when `sub_14043C1E0` finds reply field 6 (the player's own score list, reply +0x
 
 **Member results.** Args `[battleId]`; official reply `[0, [[userId, 0, 0, [[category, points], ...]], ...]]`, one entry
 per member. `[userId, -1, -1, []]` also occurs. `sub_14043E7C0` keeps asking while a member has no categories, and after
-10 s marks that member as having no result, so the -1 entry works as "not in yet". The real points are in the encrypted
-argument 4 of `battle/result`; the server cannot read them yet and gives everyone `category_result` 50.
+10 s marks that member as having no result, so the -1 entry works as "not in yet".
+
+**Scores (E3).** `battle/result` args: `[battleId, role (1 = Raider), Raider id, 2, counts, challenges, ...]`. Counts and
+challenges are JSON, encrypted by `sub_14043A290`: AES-128-CBC with PKCS7, a random IV in front, base64url without padding.
+The key is 16 fixed bytes in the game file (`DAT_1411C23B0`); it is not in this repository, set it as
+`Breaker:BattleResultKey` (32 hex digits). The counts (`sub_14043A560`) are numbers of things done, not points:
+`{"result_survivor_lose":1,"result_set_launch_key":2,"result_distance":5934,...}`.
+- Points per item, limits: `data/Common/RuleCsv/VsRival/resultSettings.rsg` (names encrypted with another key; matched by
+  order, name length, shared name prefixes and the official results). Tie order: `resultMedalCategory.rmc`. Medals:
+  `resultReward.rrd`, from 200 / 150 / 100 / 0 points.
+- A category is the sum of its items, rounded up (5934 x 0.03 = 178.02 -> 179). `category_result` is the best outcome only.
+- The reply has `category_result` and the four best categories of the role (`sub_14043C260`), filled up with zeros.
+- Checked: three official requests give exactly the official lists. One official Raider list (150 = 3 x 50 for
+  `result_escaped_raider_win`) fits the table, but its counts are not known.
 
 **Error 320422601 after the match.** The 13001 reader (`sub_140795BB0`) rejects a status 0 without `roomId`, `roomKey`
 and `roomData`; we sent only `{status:0}`. 2601 is created in one place, `sub_14080D010`: the game dropped its matching
