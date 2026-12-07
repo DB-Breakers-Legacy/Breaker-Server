@@ -330,13 +330,15 @@ public sealed class MatchmakingCoordinator(
         return output;
     }
 
+    // The member list holds {userId} objects (reader FUN_14079f990). A plain id string crashes the game: it parses the
+    // digits as JSON and looks up "userId" in a number (live 2026-12-07, access violation in FUN_140362150).
     private static OutgoingCsms CancelNotice(Player target, string battleRoomId, Player canceller) =>
         Push(target, 12116, new
         {
             status = 0,
             battleRoomId,
             cancelPrivateRoomId = canceller.RoomId,
-            cancelPrivateRoomMemberList = new[] { canceller.UserId }
+            cancelPrivateRoomMemberList = new[] { new { userId = canceller.UserId } }
         });
 
     public void Expire(DateTimeOffset now)

@@ -344,7 +344,7 @@ public sealed class MatchmakingCoordinatorTests
         Assert.Equal(0, Property(notice.Data, "status").GetInt32());
         Assert.Equal(battleRoomId, Property(notice.Data, "battleRoomId").GetString());
         Assert.Equal([UserId(1)],
-            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetString()).ToArray());
+            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetProperty("userId").GetString()).ToArray());
         Assert.False(string.IsNullOrEmpty(Property(notice.Data, "cancelPrivateRoomId").GetString()));
         Assert.False(coordinator.HasConnectionRoom(UserId(2)));
         Assert.False(coordinator.IsQueued(UserId(2)));
@@ -366,7 +366,7 @@ public sealed class MatchmakingCoordinatorTests
         var notice = Assert.Single(output, x => x.SubId == 12116);
         Assert.Equal(UserId(2), notice.TargetUserId);
         Assert.Equal([UserId(1)],
-            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetString()).ToArray());
+            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetProperty("userId").GetString()).ToArray());
         Assert.False(coordinator.HasConnectionRoom(UserId(2)));
         Assert.False(coordinator.IsQueued(UserId(2)));
         Assert.Equal(2, coordinator.PlayerCount);
@@ -505,7 +505,7 @@ public sealed class MatchmakingCoordinatorTests
         Assert.Equal(roomId, Property(output[1].Data, "cancelPrivateRoomId").GetString());
         Assert.False(string.IsNullOrEmpty(Property(output[1].Data, "battleRoomId").GetString()));
         Assert.Equal([UserId(1)],
-            Property(output[1].Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetString()).ToArray());
+            Property(output[1].Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetProperty("userId").GetString()).ToArray());
     }
 
     [Fact]

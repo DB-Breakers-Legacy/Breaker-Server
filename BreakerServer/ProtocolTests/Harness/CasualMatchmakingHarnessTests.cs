@@ -185,7 +185,7 @@ public sealed class CasualMatchmakingHarnessTests
         await a.FinAsync();
 
         var cancel = await b.ExpectAsync(12116, "cancel notify");
-        Assert.Equal(a.UserId, (string?)cancel.Data["cancelPrivateRoomMemberList"]![0]);
+        Assert.Equal(a.UserId, (string?)cancel.Data["cancelPrivateRoomMemberList"]![0]!["userId"]);
         await PollAsync(() => server.Coordinator.PlayerCount == 1);
         Assert.False(server.Coordinator.HasConnectionRoom(b.UserId));
     }
