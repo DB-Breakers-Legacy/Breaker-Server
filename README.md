@@ -16,17 +16,19 @@ Here for a play test? Go to [Join a play test](#join-a-play-test).
 
 ## Join a play test
 
-For testers: no building, no server. You need a Windows PC and the game installed from Steam (Ver. 1.9.1.002).
+For testers: no building, no server. You need a Windows PC, [Git](https://git-scm.com/download/win) and the game installed from
+Steam (Ver. 1.9.1.002).
 
-**The host sends you:** a Tailscale invite, `steam_api64.dll`, `steam_config.ini`, `set-tailscale-firewall.ps1`, the server's
-address and your own test SteamID.
+**Ask the host for:** a Tailscale invite, the server's address and your own test SteamID.
 
 1. **Tailscale:** install it from https://tailscale.com/download and accept the invite. Run `tailscale ip -4` in PowerShell and
    send the `100.x` address to the host. The host sends everyone the other players' addresses.
-2. **Back up your saves:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames` to a safe place.
-3. **Add our DLL:** close the game and open its `bin` folder (Steam: right-click the game, Manage, Browse local files). Rename
-   `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and put ours there.
-4. **Settings:** put `steam_config.ini` in `bin\BreakersRevived` (create the folder) and change these lines:
+2. **Get the files:** `git clone https://github.com/DB-Breakers-Legacy/Breaker-Server.git`
+3. **Back up your saves:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames` to a safe place.
+4. **Add our DLL:** close the game and open its `bin` folder (Steam: right-click the game, Manage, Browse local files). Rename
+   `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and copy `playtest\steam_api64.dll` from the clone there.
+5. **Settings:** create the folder `bin\BreakersRevived`, copy `steam_config.ini.example` from the clone into it, rename it to
+   `steam_config.ini` and change these lines:
    ```ini
    steamid=<your test SteamID from the host, NEVER your real one>
    persona=<your player name>
@@ -36,11 +38,11 @@ address and your own test SteamID.
    discovery_targets=<the other players' 100.x, separated by commas>
    allowed_networks=127.0.0.0/8,100.64.0.0/10
    ```
-5. **Firewall:** in PowerShell as Administrator, in the folder with the script:
+6. **Firewall:** in PowerShell as Administrator, in the cloned folder. It keeps the game on our Tailscale network:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\set-tailscale-firewall.ps1 -GameExe "<game folder>\bin\DRAGON BALL THE BREAKERS.exe" -BlockGameOutbound
+   powershell -ExecutionPolicy Bypass -File scripts\set-tailscale-firewall.ps1 -GameExe "<game folder>\bin\DRAGON BALL THE BREAKERS.exe" -BlockGameOutbound
    ```
-6. **Play:** keep Tailscale connected and start the game from Steam. The first time, create a character and do the tutorial.
+7. **Play:** keep Tailscale connected and start the game from Steam. The first time, create a character and do the tutorial.
    Then choose Online Match, pick your role (agree on **one Raider**, the rest Survivors) and begin matchmaking. Keep moving in
    the match: the game removes a player who stands still for about 2 minutes.
 
@@ -50,8 +52,9 @@ address and your own test SteamID.
 
 **For the host:** start the server as in [Play with someone over Tailscale](#5-play-with-someone-over-tailscale), with
 `Breaker__CasualMatchmaking` = `players` and `Breaker__MatchSize` = the number of players. Give every tester a made-up SteamID at
-least 10 apart (the DLL adds the number of the running game copy). `steam_config.ini` is `steam_config.ini.example`, renamed. The
+least 10 apart (the DLL adds the number of the running game copy). The
 tailnet's access rules must let testers reach the server (TCP 5000, UDP 7099-7100 and 3478-3479) and each other (UDP).
+After a change in `steam_api64`, rebuild the DLL and replace `playtest\steam_api64.dll` (now built from d197835).
 
 ## Components
 
