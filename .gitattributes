@@ -1,0 +1,2 @@
+# Windows batch files need CRLF, also in a ZIP download or with autocrlf off.
+*.cmd text eol=crlf

@@ -1,0 +1,12 @@
+// Access rules for a Tailscale network that is only used to play with friends. Guide: docs/self-hosting.md
+// Without them, everyone you invite can reach everything on all your devices in the network.
+{
+    "grants": [
+        // Everyone can reach their own devices.
+        {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+
+        // Players can reach each other only for the game: the server (TCP 5000) and game traffic (UDP).
+        // The games also connect directly to each other, on UDP ports that are not pinned down yet.
+        {"src": ["autogroup:member"], "dst": ["autogroup:member"], "ip": ["tcp:5000", "udp:*"]},
+    ],
+}
