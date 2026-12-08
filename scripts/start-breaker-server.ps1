@@ -1,13 +1,29 @@
 # Starts BreakerServer from source for local development (dotnet run). Paths are relative to the repo.
-#   powershell -ExecutionPolicy Bypass -File scripts\start-breaker-server.ps1 [-TailscaleIP <100.x>] [-Capture] [-StunDebug] [-CustomNews]
+#   powershell -ExecutionPolicy Bypass -File scripts\start-breaker-server.ps1 [-SelfHost] [-Players <2-8>] [-TailscaleIP <100.x>] [-Capture] [-StunDebug] [-CustomNews]
+# Hosting a game for friends (selfhost\host-start.cmd, docs\self-hosting.md): -SelfHost finds this PC's Tailscale address,
+# asks for the number of players and also writes the output to runtime-data\logs.
+# -Players <n>: casual matchmaking with real players; a match starts when exactly n people are searching.
 # Default: listens on 127.0.0.1 only (this PC). -TailscaleIP <this PC's `tailscale ip -4`>: also listens on that
 # Tailscale address (never 0.0.0.0) and tells clients to use it, so another player on your tailnet can connect.
 # For reviewed, reproducible builds run in a hardened container, use the breakers-sandbox tooling instead
 # (run\Start-BreakerServer.ps1).
-param([string]$TailscaleIP, [switch]$Capture, [switch]$StunDebug, [switch]$CustomNews)
+param([switch]$SelfHost, [ValidateRange(2, 8)][int]$Players, [string]$TailscaleIP, [switch]$Capture, [switch]$StunDebug, [switch]$CustomNews)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+. "$PSScriptRoot\selfhost-common.ps1"
 $data = Join-Path $repo 'runtime-data'      # not committed; see runtime-data\README.md
+
+trap { Write-Host "STOPPED: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+if (Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 5000 is already in use. Is the server already running in another window?' }
+$dotnet = Find-DotnetSdk
+if (-not $dotnet) { throw 'The .NET SDK 10 is not installed. Run selfhost\host-setup.cmd, or: winget install Microsoft.DotNet.SDK.10' }
+if ($SelfHost) {
+    if (-not $TailscaleIP) { $TailscaleIP = Get-MyTailscaleIP }
+    while (-not $Players) {
+        $answer = (Read-Host 'How many people are playing, you included? (2-8)').Trim()
+        if ($answer -match '^[2-8]$') { $Players = [int]$answer }
+    }
+}
 
 # Listen scope. Every variable is set on each run so a previous -TailscaleIP run in this shell can't linger.
 $hostIp = '127.0.0.1'
@@ -27,12 +43,19 @@ $env:Breaker__BackendBaseUrl = "http://${hostIp}:5000"
 # Diarkis session keys: unset on purpose -> fresh random keys per session (like the official server).
 Remove-Item Env:Breaker__DiarkisIvKey, Env:Breaker__DiarkisAesKey, Env:Breaker__DiarkisSidKey, Env:Breaker__DiarkisHashKey -ErrorAction SilentlyContinue
 
-# Matchmaking needs the captured battle data, otherwise the client says "game data contains old data".
 $adjust = Join-Path $data 'adjustmentdata.txt'
-if (-not (Test-Path $adjust)) { throw "Missing $adjust (see runtime-data\README.md)" }
-$expected = (Get-Content (Join-Path $data 'runtime-data.sha256') | Where-Object { $_ -match '  adjustmentdata\.txt$' }).Substring(0, 64)
-if ((Get-FileHash $adjust -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "adjustmentdata.txt hash mismatch (expected $expected)" }
+Assert-AdjustmentData $adjust
 $env:Breaker__AdjustmentDataPath = $adjust
+
+if ($Players) {
+    $env:Breaker__CasualMatchmaking = 'players'
+    $env:Breaker__MatchSize = $Players
+    $env:Breaker__MinHumans = $Players
+    $env:Breaker__FillWithBots = 'false'
+}
+# Optional: real match scores. Without the key every player gets the same base score.
+$scoreKey = Join-Path $data 'battle-result-key.txt'
+if (Test-Path -LiteralPath $scoreKey) { $env:Breaker__BattleResultKey = (Get-Content -LiteralPath $scoreKey -Raw).Trim() }
 
 # Official save imports: drop <steamId>.json here (see docs\migrating-official-saves.md).
 $env:Breaker__ImportDir = Join-Path $data 'save-imports'
@@ -46,4 +69,16 @@ if ($CustomNews) {
 if ($Capture) { $env:BREAKER_CAPTURE_DIR = Join-Path $data "captures\$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
 
 Write-Host "Starting server: $env:Urls, UDP/STUN on $hostIp (fresh Diarkis keys per session) ..."
-dotnet run --project (Join-Path $repo 'BreakerServer\BreakerServer\BreakerServer.csproj')
+$project = Join-Path $repo 'BreakerServer\BreakerServer\BreakerServer.csproj'
+if (-not $SelfHost) { & $dotnet run --project $project; return }
+
+$log = Join-Path $data "logs\server-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+New-Item -ItemType Directory -Force (Split-Path $log -Parent) | Out-Null
+Write-Host ''
+Write-Host "  Your server address:  $hostIp   (send this to your friends)" -ForegroundColor Green
+Write-Host "  A match starts when exactly $Players people are searching, one of them as the Raider."
+Write-Host '  The server is ready at the line "Now listening on". Keep this window open while you play; Ctrl+C stops it.'
+Write-Host '  Don''t click inside this window: selecting text can pause the server (Esc resumes it).'
+Write-Host "  Log: $log"
+Write-Host ''
+& $dotnet run --project $project | Tee-Object -FilePath $log

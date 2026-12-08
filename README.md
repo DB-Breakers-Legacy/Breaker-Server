@@ -10,50 +10,19 @@ infrastructure, Steam, or real player accounts — it is for local/private play
 and preservation research only.
 
 Current state: **two real players can find each other over Tailscale, play a full match, see their
-results and queue again.** Tested with two automated game clients; more than two players is not tested yet.
+results and queue again.** Tested with automated game clients and in a play test with a real player on their own PC; more than two
+players is not tested yet.
 
-Here for a play test? Go to [Join a play test](#join-a-play-test).
+**Want to play?** [Host a game for your friends, or join one](docs/self-hosting.md): a step-by-step guide with
+double-click setup files in `selfhost\`. No building of the DLL, no editing of settings.
 
 ## Join a play test
 
-For testers: no building, no server. You need a Windows PC, [Git](https://git-scm.com/download/win) and the game installed from
-Steam (Ver. 1.9.1.002).
+Follow [Join a friend's server](docs/self-hosting.md#join-a-friends-server). Ask the host for a Tailscale invite and the
+server address.
 
-**Ask the host for:** a Tailscale invite, the server's address and your own test SteamID.
-
-1. **Tailscale:** install it from https://tailscale.com/download and accept the invite. Run `tailscale ip -4` in PowerShell and
-   send the `100.x` address to the host. The host sends everyone the other players' addresses.
-2. **Get the files:** `git clone https://github.com/DB-Breakers-Legacy/Breaker-Server.git`
-3. **Back up your saves:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames` to a safe place.
-4. **Add our DLL:** close the game and open its `bin` folder (Steam: right-click the game, Manage, Browse local files). Rename
-   `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and copy `playtest\steam_api64.dll` from the clone there.
-5. **Settings:** create the folder `bin\BreakersRevived`, copy `steam_config.ini.example` from the clone into it, rename it to
-   `steam_config.ini` and change these lines:
-   ```ini
-   steamid=<your test SteamID from the host, NEVER your real one>
-   persona=<your player name>
-   backend_host=<server 100.x>
-   custom_server=<server 100.x>
-   bind_address=<your own 100.x>
-   discovery_targets=<the other players' 100.x, separated by commas>
-   allowed_networks=127.0.0.0/8,100.64.0.0/10
-   ```
-6. **Firewall:** in PowerShell as Administrator, in the cloned folder. It keeps the game on our Tailscale network:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\set-tailscale-firewall.ps1 -GameExe "<game folder>\bin\DRAGON BALL THE BREAKERS.exe" -BlockGameOutbound
-   ```
-7. **Play:** keep Tailscale connected and start the game from Steam. The first time, create a character and do the tutorial.
-   Then choose Online Match, pick your role (agree on **one Raider**, the rest Survivors) and begin matchmaking. Keep moving in
-   the match: the game removes a player who stands still for about 2 minutes.
-
-**Something went wrong?** Send the host the time, a screenshot and `bin\BreakersRevived\Logs\BreakersRevived.log`.
-
-**Back to the normal game:** delete our `steam_api64.dll`, rename the `.bak` file back, and run the firewall script with `-Remove`.
-
-**For the host:** start the server as in [Play with someone over Tailscale](#5-play-with-someone-over-tailscale), with
-`Breaker__CasualMatchmaking` = `players` and `Breaker__MatchSize` = the number of players. Give every tester a made-up SteamID at
-least 10 apart (the DLL adds the number of the running game copy). The
-tailnet's access rules must let testers reach the server (TCP 5000, UDP 7099-7100 and 3478-3479) and each other (UDP).
+**For the host:** start the server with `selfhost\host-start.cmd` as in [the guide](docs/self-hosting.md#host). The tailnet's access
+rules must let testers reach the server (TCP 5000, UDP 7099-7100 and 3478-3479) and each other (UDP).
 After a change in `steam_api64`, rebuild the DLL and replace `playtest\steam_api64.dll` (now built from d197835).
 
 ## Components
@@ -152,12 +121,12 @@ bot works. Logs: the server window, and `bin\BreakersRevived\Logs\BreakersRevive
 What works today: both players connect to one server, log in, reach the lobby and play practice. Casual
 matchmaking fills the room with bots by default, so each player gets their own match. Real-player
 matchmaking exists and by default **waits for 8 real players** before a match starts (see the settings below); turn it on before starting the
-server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Playing a match with just two
-real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
+server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). `start-breaker-server.ps1 -Players <n>` sets this
+and the match size for exactly n players (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
 Two real game clients can play a full match over Tailscale, see their results and queue again; more than two players is not tested yet.
 If a player crashes or never connects after a match is found, the others go back to searching after 30 seconds.
 
-Match scores: set `$env:Breaker__BattleResultKey` to the game's key (32 hexadecimal characters; where it is:
+Match scores: put the game's key in `runtime-data\battle-result-key.txt`, or set `$env:Breaker__BattleResultKey` (32 hexadecimal characters; where it is:
 `docs/new-matchmaking-research.md`, "Scores (E3)"). Without it every player gets the same base score.
 
 Settings for players mode (environment variable form `Breaker__<Name>`, or `appsettings.json`), checked at start-up:
@@ -172,25 +141,12 @@ Settings for players mode (environment variable form `Breaker__<Name>`, or `apps
 A match forms as soon as `MatchSize` humans are queued. With `FillWithBots` on, it also forms once at least
 `MinHumans` are queued and the oldest has waited `FillAfterSeconds`; bots take the remaining slots.
 
-1. Both PCs join the same tailnet. Each player runs `tailscale ip -4` and shares the `100.x` address.
-2. Firewall, recommended, in an elevated (Run as Administrator) PowerShell. Host:
-   `powershell -ExecutionPolicy Bypass -File scripts\set-tailscale-firewall.ps1 -Server -GameExe "<game folder>\bin\<game exe>" -BlockGameOutbound`.
-   The other player runs the same without `-Server`. It allows the server and game ports only from Tailscale
-   addresses, and blocks the game's traffic to anything outside the tailnet. `-Remove` deletes the rules.
-3. Host starts the server on its Tailscale address. It still listens on `127.0.0.1`, and never on `0.0.0.0`:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\start-breaker-server.ps1 -TailscaleIP <host 100.x>
-   ```
-4. Each player edits `bin\BreakersRevived\steam_config.ini` (keep your own, different, made-up `steamid`; never your real one):
-   ```ini
-   backend_host=<host 100.x>                ; the host uses its own 100.x too
-   bind_address=<my 100.x>
-   discovery_targets=<the other player's 100.x>
-   lan_broadcast=0
-   allowed_networks=127.0.0.0/8,100.64.0.0/10
-   ```
-5. Check before playing: `Get-NetUDPEndpoint -LocalPort 47584,7099,7100,3478,3479` lists only `100.x` and
-   `127.0.0.1` addresses, never `0.0.0.0`.
+Steps: [docs/self-hosting.md](docs/self-hosting.md). The scripts behind it, for development:
+
+- `scripts\setup-game.ps1` backs up the saves, installs the DLL, writes `steam_config.ini` and adds the firewall rules;
+  `scripts\undo-game.ps1` reverses it.
+- `scripts\start-breaker-server.ps1 -TailscaleIP <host 100.x> -Players <2-8>` listens on that address and `127.0.0.1`, never on `0.0.0.0`.
+- Check: `Get-NetUDPEndpoint -LocalPort 47584,7099,7100,3478,3479` lists only `100.x` and `127.0.0.1` addresses.
 
 ### Diarkis session keys (optional)
 
