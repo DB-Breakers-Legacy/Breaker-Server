@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**C5 was built differently (2026-12-07):** the game ignores a 12116 about another room, so the others get 12123 and stay queued. See the research log, "2026-12-07 - C5/E8".
+
 **Goal:** Two server fixes found by milestone C's final review: a requeue clears a stale battle entry (B8), and a connection room whose humans don't all attach within a deadline dissolves the match instead of leaving the attached players waiting for 22100 forever (C5).
 
 **Architecture:** B8 is a two-line change in `MatchmakingCoordinator.DropForRejoin`, mirroring `RemoveSession`. C5 gives each connection room a creation time. The **matching** listener's tick asks `ConnectionRoomCoordinator` for rooms past the deadline (the connection-room lock), then asks `MatchmakingCoordinator` to dissolve those matches (the matchmaking lock). These calls run one after the other, never nested, which keeps the lock order: listener `_gate` → `ConnectionRoomCoordinator._sync` → `MatchmakingCoordinator._sync`. The 12116 notices go out on the matching listener, the same way the leave/FIN path sends them today.

@@ -9,8 +9,52 @@ GPL-3.0. Not affiliated with Bandai Namco. Never point this at official
 infrastructure, Steam, or real player accounts — it is for local/private play
 and preservation research only.
 
-Current state: **the C# server can progress the client through the menu and into
-the tutorial flow, but entering the actual game is not implemented yet**.
+Current state: **two real players can find each other over Tailscale, play a full match, see their
+results and queue again.** Tested with two automated game clients; more than two players is not tested yet.
+
+Here for a play test? Go to [Join a play test](#join-a-play-test).
+
+## Join a play test
+
+For testers: no building, no server. You need a Windows PC, [Git](https://git-scm.com/download/win) and the game installed from
+Steam (Ver. 1.9.1.002).
+
+**Ask the host for:** a Tailscale invite, the server's address and your own test SteamID.
+
+1. **Tailscale:** install it from https://tailscale.com/download and accept the invite. Run `tailscale ip -4` in PowerShell and
+   send the `100.x` address to the host. The host sends everyone the other players' addresses.
+2. **Get the files:** `git clone https://github.com/DB-Breakers-Legacy/Breaker-Server.git`
+3. **Back up your saves:** copy `%LOCALAPPDATA%\BANDAI NAMCO Entertainment\DRAGON BALL THE BREAKERS\Saved\SaveGames` to a safe place.
+4. **Add our DLL:** close the game and open its `bin` folder (Steam: right-click the game, Manage, Browse local files). Rename
+   `steam_api64.dll` to `steam_api64.dll.steam-original.bak` and copy `playtest\steam_api64.dll` from the clone there.
+5. **Settings:** create the folder `bin\BreakersRevived`, copy `steam_config.ini.example` from the clone into it, rename it to
+   `steam_config.ini` and change these lines:
+   ```ini
+   steamid=<your test SteamID from the host, NEVER your real one>
+   persona=<your player name>
+   backend_host=<server 100.x>
+   custom_server=<server 100.x>
+   bind_address=<your own 100.x>
+   discovery_targets=<the other players' 100.x, separated by commas>
+   allowed_networks=127.0.0.0/8,100.64.0.0/10
+   ```
+6. **Firewall:** in PowerShell as Administrator, in the cloned folder. It keeps the game on our Tailscale network:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\set-tailscale-firewall.ps1 -GameExe "<game folder>\bin\DRAGON BALL THE BREAKERS.exe" -BlockGameOutbound
+   ```
+7. **Play:** keep Tailscale connected and start the game from Steam. The first time, create a character and do the tutorial.
+   Then choose Online Match, pick your role (agree on **one Raider**, the rest Survivors) and begin matchmaking. Keep moving in
+   the match: the game removes a player who stands still for about 2 minutes.
+
+**Something went wrong?** Send the host the time, a screenshot and `bin\BreakersRevived\Logs\BreakersRevived.log`.
+
+**Back to the normal game:** delete our `steam_api64.dll`, rename the `.bak` file back, and run the firewall script with `-Remove`.
+
+**For the host:** start the server as in [Play with someone over Tailscale](#5-play-with-someone-over-tailscale), with
+`Breaker__CasualMatchmaking` = `players` and `Breaker__MatchSize` = the number of players. Give every tester a made-up SteamID at
+least 10 apart (the DLL adds the number of the running game copy). The
+tailnet's access rules must let testers reach the server (TCP 5000, UDP 7099-7100 and 3478-3479) and each other (UDP).
+After a change in `steam_api64`, rebuild the DLL and replace `playtest\steam_api64.dll` (now built from d197835).
 
 ## Components
 
@@ -49,7 +93,7 @@ Windows 10/11 PowerShell, run from the repo root.
 ### 1. Build and test
 
 ```powershell
-dotnet test BreakerServer/ProtocolTests/ProtocolTests.csproj        # 81 tests should pass
+dotnet test BreakerServer/ProtocolTests/ProtocolTests.csproj        # all should pass
 dotnet build BreakerServer/BreakerServer/BreakerServer.csproj
 
 # The DLL: open "Developer PowerShell for VS 2022" in the repo root
@@ -72,7 +116,7 @@ msbuild steam_api64\steam_api64.vcxproj /p:Configuration=Release /p:Platform=x64
 - **The DLL guards you too:** at every start it copies `SaveGames` to `Saved\BreakersRevived-save-backups\<date-time>`
   (newest 10 kept; `save_backup_keep=<n>` changes that, `save_backup=0` turns it off). If `steamid` is a Steam account
   that has signed in on this PC, it stops with an error before the save is read: the game exits, and the reason is in
-  ``bin\BreakersRevived\BreakersRevived.log``.
+  `bin\BreakersRevived\Logs\BreakersRevived.log`.
 - The DLL never touches Steam: it always runs offline, and without `steam_config.ini` it uses its own made-up default
   SteamID. Your normal game comes back when you swap the original `steam_api64.dll` back, or with Steam's
   "Verify integrity of game files".
@@ -111,6 +155,7 @@ matchmaking exists and by default **waits for 8 real players** before a match st
 server with `$env:Breaker__CasualMatchmaking = "players"` (default `bots`). Playing a match with just two
 real players: set `$env:Breaker__MatchSize = "2"` as well (milestone M2 in `docs/tailscale-matchmaking-plan.md`, which also has the full checklist).
 Two real game clients can play a full match over Tailscale, see their results and queue again; more than two players is not tested yet.
+If a player crashes or never connects after a match is found, the others go back to searching after 30 seconds.
 
 Match scores: set `$env:Breaker__BattleResultKey` to the game's key (32 hexadecimal characters; where it is:
 `docs/new-matchmaking-research.md`, "Scores (E3)"). Without it every player gets the same base score.
@@ -186,13 +231,9 @@ emulation. It does not validate tickets with Steam.
 
 ## Known issues / deliberate omissions
 
-- The C# rewrite is still under active development and does not currently
-  complete the full game-entry flow.
-- The client can currently progress through the server connection process and
-  reach the tutorial flow.
+- XP, Zeny and other match rewards are not saved yet.
 - Match/session behavior is still being implemented. `Breaker:CasualMatchmaking` = `bots` (default) gives
-  each player their own match with bots; `players` uses the real-player coordinator, which needs 8 players.
-  A two-player match is milestone M2 in `docs/tailscale-matchmaking-plan.md`.
+  each player their own match with bots; `players` matches real players and waits for `MatchSize` of them (default 8).
 - `docs/running-the-server.txt` describes the original dev PC (its `D:\` paths); on other PCs use the
   steps above.
 - Some responses and game data are still placeholders while the remaining

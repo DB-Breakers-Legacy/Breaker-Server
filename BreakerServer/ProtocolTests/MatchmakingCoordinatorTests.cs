@@ -326,34 +326,28 @@ public sealed class MatchmakingCoordinatorTests
     }
 
     [Fact]
-    public void LeaveAfterMatchFound_NotifiesTheOthers()
+    public void LeaveAfterMatchFound_TheOtherSearchesOn()
     {
         var coordinator = CreateCoordinator(o => o.MatchSize = 2);
         Queue(coordinator, 1);
-        var found = Queue(coordinator, 2);
-        var battleRoomId = Property(
-            found.Last(x => x.SubId == 12102 && x.TargetUserId == UserId(2)).Data, "battleRoomId").GetString();
+        Queue(coordinator, 2);
         Assert.True(coordinator.HasConnectionRoom(UserId(2)));
 
         var notices = coordinator.RemoveSession(UserId(1));
 
         var notice = Assert.Single(notices);
-        Assert.Equal(12116U, notice.SubId);
+        Assert.Equal(12123U, notice.SubId);
         Assert.True(notice.Push);
         Assert.Equal(UserId(2), notice.TargetUserId);
-        Assert.Equal(0, Property(notice.Data, "status").GetInt32());
-        Assert.Equal(battleRoomId, Property(notice.Data, "battleRoomId").GetString());
-        Assert.Equal([UserId(1)],
-            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetProperty("userId").GetString()).ToArray());
-        Assert.False(string.IsNullOrEmpty(Property(notice.Data, "cancelPrivateRoomId").GetString()));
+        Assert.False(string.IsNullOrEmpty(Property(notice.Data, "roomId").GetString()));
         Assert.False(coordinator.HasConnectionRoom(UserId(2)));
-        Assert.False(coordinator.IsQueued(UserId(2)));
-        Assert.Equal(0, coordinator.QueueCount);
+        Assert.True(coordinator.IsQueued(UserId(2)));
+        Assert.Equal(1, coordinator.QueueCount);
         Assert.Equal(1, coordinator.PlayerCount);
     }
 
     [Fact]
-    public void RecreateAfterMatchFound_NotifiesTheOthers()
+    public void RecreateAfterMatchFound_TheOtherSearchesOn()
     {
         var coordinator = CreateCoordinator(o => o.MatchSize = 2);
         Queue(coordinator, 1);
@@ -363,12 +357,11 @@ public sealed class MatchmakingCoordinatorTests
         var output = coordinator.Handle(Request(UserId(1), 12000, CreateData(1)));
 
         Assert.Contains(output, x => x.SubId == 13000 && x.TargetUserId == UserId(1));
-        var notice = Assert.Single(output, x => x.SubId == 12116);
+        var notice = Assert.Single(output, x => x.SubId == 12123);
         Assert.Equal(UserId(2), notice.TargetUserId);
-        Assert.Equal([UserId(1)],
-            Property(notice.Data, "cancelPrivateRoomMemberList").EnumerateArray().Select(x => x.GetProperty("userId").GetString()).ToArray());
         Assert.False(coordinator.HasConnectionRoom(UserId(2)));
-        Assert.False(coordinator.IsQueued(UserId(2)));
+        Assert.True(coordinator.IsQueued(UserId(2)));
+        Assert.False(coordinator.IsQueued(UserId(1)));
         Assert.Equal(2, coordinator.PlayerCount);
     }
 
@@ -385,8 +378,7 @@ public sealed class MatchmakingCoordinatorTests
         coordinator.RemoveSession(UserId(1));
         Assert.False(coordinator.IsInGroup(UserId(2), oldGroup));
 
-        Queue(coordinator, 1);
-        var second = Queue(coordinator, 2);
+        var second = Queue(coordinator, 1);   // player 2 is still in the queue
         var found = second.First(x => x.SubId == 12105);
         Assert.NotEqual(oldGroup, found.GroupId);
         Assert.NotEqual(oldBattle, Property(found.Data, "battleRoomId").GetString());
@@ -420,12 +412,12 @@ public sealed class MatchmakingCoordinatorTests
         Queue(coordinator, 1);
         Assert.False(coordinator.HasActiveBattle(UserId(1)));
 
-        // Player 1 matches player 3; player 3 leaves before battle/start: player 1 must get 12116.
+        // Player 1 matches player 3; player 3 leaves before battle/start: player 1 must be told.
         var found = Queue(coordinator, 3);
         Assert.Contains(found, x => x.SubId == 12105);
         var notices = coordinator.RemoveSession(UserId(3));
 
-        var notice = Assert.Single(notices, x => x.SubId == 12116);
+        var notice = Assert.Single(notices, x => x.SubId == 12123);
         Assert.Equal(UserId(1), notice.TargetUserId);
     }
 

@@ -1043,6 +1043,37 @@ Raider goes back to the role selection, the Survivor to its room.
 **Log trap.** Until f0962e1 a request that threw was logged as `-> 200`, although the client got 400 or 500. Older logs
 cannot be used to show that an HTTP call succeeded.
 
+### 2026-12-07 - C5/E8: a found match loses a player before the battle
+
+Game Ver.1.9.1.002. "Live" = two real clients over Tailscale; one game is killed (no FIN) when the server forms the match.
+
+**Before.** The other player stayed on "Establishing the connection..." for 180 s, then got "Failed to connect to room
+members", 320001606. The same with the Raider or the Survivor gone. When the killed player came back and queued, no match
+formed.
+
+**What the game does (static).**
+
+- 12123 (`{roomId}`, reader `sub_140786190`) and 22102 (`{connectionRoomId}`) share the handler `FUN_140819d80`. It compares
+  no id. In every state except 0 and 13-15 the game goes to state 13, and states 13 -> 14 -> 15 -> 0 (`FUN_14081ab50`) drop
+  the connection-room session and the match's data and wait for a new 12105.
+- A new 12105 is accepted only in states 0, 14 and 15, otherwise error 1600 (`FUN_140819b90`). Ours follows 1.5 s after a
+  match forms, so a match that forms right after the 12123 is not too early.
+- 12116 about another player's room is ignored (`FUN_140803190`). It is no way to tell the rest of a match.
+- The game's own limits: 30 s until the members are ready (1620), 60 s for P2P (1621), 180 s for the whole phase (1606). All
+  three end in an error.
+
+**Now.** The others get 12123 and keep their place in the queue. The leaver's party gets the 12116 for its own room and
+leaves the queue. The players of a found match have 30 s from its forming to reach the connection room (live clients need
+2.6 s); who is missing then is taken out like a leaver.
+
+**Live with the fix.** Six runs. The 12123 goes out 30.0-30.5 s after the match formed, the screen goes back to the normal search with its
+Cancel button, and the connection-room session ends within 0.1 s. When the killed player queued again, the waiting player got
+the second match and the battle started, without any input.
+
+**Not covered.** A clean leave (FIN or 12002) was not tried live after a match was found; it sends the same 12123, without
+the wait. A player who drops after everyone joined and before battle/start is still left to the game's own 60 s limit. The
+player count on the waiting player's screen stays at the lost match's number until the next 12102.
+
 ## Next update checklist
 
 - [x] Record the build/test/format result on merged PR #5; build and tests pass,

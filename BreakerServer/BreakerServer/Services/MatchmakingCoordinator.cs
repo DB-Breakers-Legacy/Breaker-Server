@@ -30,6 +30,10 @@ public sealed class MatchmakingCoordinator(
 {
     private static readonly TimeSpan QueueLifetime = TimeSpan.FromMinutes(2);
 
+    // How long the players of a found match have to reach its connection room. Live clients need about 3 s; the game
+    // itself gives up after 180 s, with an error (1606).
+    private static readonly TimeSpan ConnectDeadline = TimeSpan.FromSeconds(30);
+
     private sealed class Player(string userId, ushort platform)
     {
         public string UserId { get; } = userId;
@@ -45,11 +49,13 @@ public sealed class MatchmakingCoordinator(
         public bool Completed { get; set; }
         public DateTimeOffset QueuedAt { get; set; }   // when the 12017 arrived
         public MatchGroup? Group { get; set; }
+        public bool Connected { get; set; }   // in the connection room of Group, see SetConnected
         public DateTimeOffset LastSeen { get; set; } = DateTimeOffset.UtcNow;
     }
 
-    private sealed class MatchGroup(string battleRoomId)
+    private sealed class MatchGroup(string battleRoomId, DateTimeOffset formedAt)
     {
+        public DateTimeOffset FormedAt { get; } = formedAt;
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public string BattleRoomId { get; } = battleRoomId;
         public string ConnectionRoomId { get; } = NewId(16);
@@ -184,6 +190,17 @@ public sealed class MatchmakingCoordinator(
         }
     }
 
+    /// <summary>The connection room reports who is in it until everyone has joined. Ignored for a match the user is no
+    /// longer in: its old connection can close after the next match formed.</summary>
+    public void SetConnected(string userId, string connectionRoomId, bool connected)
+    {
+        lock (_sync)
+        {
+            if (_players.TryGetValue(userId, out var player) && player.Group?.ConnectionRoomId == connectionRoomId)
+                player.Connected = connected;
+        }
+    }
+
     /// <summary>battle/start. The live game sends it from the host only (run 20261207-022644), so it starts the battle
     /// for every member: from here on a member who leaves or closes a session does not cancel the match.</summary>
     public string StartBattle(string userId, string leader)
@@ -253,7 +270,7 @@ public sealed class MatchmakingCoordinator(
     }
 
     /// <summary>Drops the user's state (FIN or idle timeout). Before the user's battle starts, the rest of a
-    /// formed match gets 12116 and goes back to "in room, not queued". The caller sends the result outside any lock.</summary>
+    /// formed match goes back to searching (see <see cref="Dissolve"/>). The caller sends the result outside any lock.</summary>
     public IReadOnlyList<OutgoingCsms> RemoveSession(string? userId)
     {
         if (userId is null)
@@ -279,27 +296,50 @@ public sealed class MatchmakingCoordinator(
         }
     }
 
-    // The group lost `leaver` before its battle started: every other member without a battle goes back to
-    // "in room, not queued" and gets 12116 (decomp sub_14055A370). The leaver is reset too (a cancel keeps them in the room).
-    private List<OutgoingCsms> Dissolve(MatchGroup group, Player leaver)
+    // The group lost `leavers` before its battle started. The others stay in the queue, with their place in it, and get
+    // 12123: the game drops the match and its connection and waits for the next 12105 (FUN_140819d80, states 13-15 of
+    // FUN_14081ab50). 12116 would not do: the game ignores one about another room (FUN_140803190). The leavers are out of
+    // the queue, and so is the rest of their party: it gets the 12116, which takes it back to its room.
+    private List<OutgoingCsms> Dissolve(MatchGroup group, params Player[] leavers)
     {
         var output = new List<OutgoingCsms>();
-        group.Members.Remove(leaver);
-        leaver.Group = null;
-        leaver.Completed = false;
-        foreach (var member in group.Members.ToArray())
+        foreach (var member in group.Members.Where(x => !_activeBattles.ContainsKey(x.UserId)).ToArray())
         {
-            if (_activeBattles.ContainsKey(member.UserId))
-                continue;   // that member's battle already started: milestone C owns it
             group.Members.Remove(member);
             member.Group = null;
+            var leaver = leavers.FirstOrDefault(x => x.RoomMembers.Contains(member));
+            if (leaver is null)
+            {
+                output.Add(Push(member, 12123, new { roomId = member.RoomId }));
+                continue;
+            }
             member.Completed = false;
-            output.Add(CancelNotice(member, group.BattleRoomId, leaver));
+            if (!leavers.Contains(member))   // the caller answers the leavers
+                output.Add(CancelNotice(member, group.BattleRoomId, leaver));
         }
         return output;
     }
 
-    // 12002: leave room and queue. A formed match dissolves (12116) unless the leaver's battle started.
+    // A player who crashed sends no goodbye, and the others would wait for it until the game gives up. After the deadline
+    // the players who are not in the connection room are out; if such a game still runs, its 12116 takes it to its room.
+    private List<OutgoingCsms> DropUnconnected(DateTimeOffset now)
+    {
+        var output = new List<OutgoingCsms>();
+        foreach (var group in _players.Values.Select(x => x.Group).OfType<MatchGroup>().Distinct()
+                     .Where(x => now - x.FormedAt > ConnectDeadline).ToArray())
+        {
+            var missing = group.Members.Where(x => !x.Connected && !_activeBattles.ContainsKey(x.UserId)).ToArray();
+            if (missing.Length == 0)
+                continue;
+            logger?.LogWarning("Casual match {BattleRoomId}: {Missing} of {Humans} players did not connect in time; the others search on",
+                group.BattleRoomId, missing.Length, group.Members.Count);
+            output.AddRange(Dissolve(group, missing));
+            output.AddRange(missing.Select(x => CancelNotice(x, group.BattleRoomId, x)));
+        }
+        return output;
+    }
+
+    // 12002: leave room and queue. A formed match dissolves unless the leaver's battle started.
     private IReadOnlyList<OutgoingCsms> Leave(CsmsPacket request)
     {
         var player = Refresh(request);
@@ -356,7 +396,7 @@ public sealed class MatchmakingCoordinator(
     }
 
     // A user who creates or joins a room again has left the match they were in: dissolve it like a leave/FIN
-    // (12116 to the rest) and drop the old entry. A battle entry left over from a battle whose battle/result never
+    // and drop the old entry. A battle entry left over from a battle whose battle/result never
     // ran is cleared too (like RemoveSession); a late battle/result then skips CompleteBattle (HasActiveBattle is false).
     // If that battle had started, the old group is not dissolved. Returns the notices for the caller's output.
     private List<OutgoingCsms> DropForRejoin(string userId)
@@ -380,7 +420,7 @@ public sealed class MatchmakingCoordinator(
             gameRule = IntProperty(data.RootElement, "gameRule");
         }
 
-        // Only after the body parsed: a malformed 12000 must not dissolve the group and lose its 12116 notices.
+        // Only after the body parsed: a malformed 12000 must not dissolve the group and lose its notices.
         var notices = DropForRejoin(request.UserId);
 
         player.RoomMembers.Add(player);
@@ -498,12 +538,12 @@ public sealed class MatchmakingCoordinator(
         return output;
     }
 
-    /// <summary>Forms the matches the fill timer allows (full-size matches form at 12017 already).
-    /// Returns their match-found messages; the caller sends them outside any lock.</summary>
+    /// <summary>Ends found matches whose players did not all connect in time, then forms the matches the queue and the
+    /// fill timer allow. Returns the messages; the caller sends them outside any lock.</summary>
     public IReadOnlyList<OutgoingCsms> Tick(DateTimeOffset now)
     {
         lock (_sync)
-            return FormMatches(now);
+            return [.. DropUnconnected(now), .. FormMatches(now)];
     }
 
     // The one place that decides when a match forms. Queue = players who sent 12017 and are in no group,
@@ -525,9 +565,12 @@ public sealed class MatchmakingCoordinator(
             else
                 return output;
 
-            var group = new MatchGroup(newBattleRoomId?.Invoke() ?? NewId(16));
+            var group = new MatchGroup(newBattleRoomId?.Invoke() ?? NewId(16), now);
             foreach (var member in humans)
+            {
                 member.Group = group;
+                member.Connected = false;
+            }
             group.Members.AddRange(humans);
             for (var i = 1; i <= _matchSize - humans.Count; i++)
                 group.Bots.Add(BotMember(i));
