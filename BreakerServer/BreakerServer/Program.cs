@@ -17,6 +17,9 @@ builder.Services.AddOptions<BreakerOptions>()
     .PostConfigure(options =>
         options.StunPorts = options.StunPorts.Length == 0 ? [3478, 3479] : options.StunPorts.Distinct().ToArray())
     .Validate(HasValidDiarkisKeys, "Breaker Diarkis keys are optional, but if any is set all four must be hexadecimal strings with valid lengths.")
+    .Validate(options => options.BattleResultKey.Length == 0
+            || (options.BattleResultKey.Length == 32 && options.BattleResultKey.All(char.IsAsciiHexDigit)),
+        "Breaker:BattleResultKey must be empty or 32 hexadecimal digits.")
     .Validate(options => System.Net.IPAddress.TryParse(options.BindAddress, out _),
         "Breaker:BindAddress must be an IP address (127.0.0.1, this PC's Tailscale IP, or 0.0.0.0 for every interface).")
     .Validate(options => options.CasualMatchmaking.ToLowerInvariant() is "bots" or "players",

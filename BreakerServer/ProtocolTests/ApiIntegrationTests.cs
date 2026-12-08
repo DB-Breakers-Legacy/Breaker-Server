@@ -526,8 +526,51 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
 
     private sealed class TwoPlayerMatchApiFactory : BreakerApiFactory
     {
+        public byte[] BattleResultKey { get; } = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+
         protected override IEnumerable<KeyValuePair<string, string?>> ExtraSettings() =>
-            [new("Breaker:MatchSize", "2")];
+            [new("Breaker:MatchSize", "2"), new("Breaker:BattleResultKey", Convert.ToHexString(BattleResultKey))];
+    }
+
+    // Each player's own points: in the answer to their battle/result and in the list every member gets.
+    [Fact]
+    public async Task BattleResult_ScoresEachPlayerFromTheirOwnCounts()
+    {
+        using var factory = new TwoPlayerMatchApiFactory();
+        using var client = factory.CreateClient();
+        var coordinator = factory.Services.GetRequiredService<BreakerServer.Services.MatchmakingCoordinator>();
+        var host = await Authenticate(76561198000000307, 76561198000000307, client);
+        var survivor = await Authenticate(76561198000000308, 76561198000000308, client);
+        QueueCasual(coordinator, host);
+        QueueCasual(coordinator, survivor);
+        using var started = await Post("/dbtb-prd/025348/api/battle/start",
+            Body(host, 0, new object?[] { host, survivor }), client);
+        var battleId = ObjectTree.Text(ObjectTree.List(ObjectTree.List(await ReadResponse(started))[1])[1]);
+
+        const string raiderScores = "category_result=200 category_civilian=70 category_evolution=50 category_move=3 category_survivor=0";
+        const string survivorScores = "category_result=50 category_set_key=200 category_move=30 category_alive=0 category_recovery=0";
+        Assert.Equal(raiderScores, await Send(host, 1, 100,
+            """{"result_raider_win":1,"result_absorb_civilian":2,"result_raider_level":1,"result_distance":100}"""));
+        Assert.Equal(survivorScores, await Send(survivor, 0, 0,
+            """{"result_survivor_lose":1,"result_set_launch_key":2,"result_distance":1000}"""));
+
+        using var response = await Post("/dbtb-prd/025348/api/battle/get_battle_member_result_list", Body(survivor, battleId), client);
+        var members = ObjectTree.List(ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1], 2)[1])
+            .Select(x => ObjectTree.List(x, 4)).Select(x => (ObjectTree.Text(x[0]), Text(x[3]))).ToArray();
+        Assert.Equal([(host, raiderScores), (survivor, survivorScores)], members);
+
+        static object?[] Body(string token, params object?[] args) =>
+            [new Dictionary<string, object?> { ["userId"] = token }, args];
+
+        static string Text(object? list) => string.Join(' ', ObjectTree.List(list).Select(x => ObjectTree.List(x, 2))
+            .Select(x => $"{ObjectTree.Text(x[0])}={ObjectTree.Int32(x[1])}"));
+
+        async Task<string> Send(string token, int role, int raiderId, string counts)
+        {
+            using var result = await Post("/dbtb-prd/025348/api/battle/result",
+                Body(token, battleId, role, raiderId, 2, BattleScoreTests.Encrypt(counts, factory.BattleResultKey)), client);
+            return Text(ObjectTree.List(ObjectTree.List(await ReadResponse(result))[1], 11)[6]);
+        }
     }
 
     [Fact]

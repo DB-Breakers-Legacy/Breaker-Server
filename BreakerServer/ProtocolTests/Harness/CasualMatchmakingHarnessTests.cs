@@ -174,7 +174,7 @@ public sealed class CasualMatchmakingHarnessTests
     }
 
     [Fact]
-    public async Task PlayersMode_FinAfterMatchFound_TellsTheOtherPlayer()
+    public async Task PlayersMode_FinAfterMatchFound_TheOtherPlayerSearchesOn()
     {
         await using var server = await HarnessServer.StartAsync("players", o => o.MatchSize = 2);
         using var a = await server.ConnectAsync("client1", 1);
@@ -184,10 +184,10 @@ public sealed class CasualMatchmakingHarnessTests
 
         await a.FinAsync();
 
-        var cancel = await b.ExpectAsync(12116, "cancel notify");
-        Assert.Equal(a.UserId, (string?)cancel.Data["cancelPrivateRoomMemberList"]![0]!["userId"]);
+        await b.ExpectAsync(12123, "match lost");
         await PollAsync(() => server.Coordinator.PlayerCount == 1);
         Assert.False(server.Coordinator.HasConnectionRoom(b.UserId));
+        Assert.True(server.Coordinator.IsQueued(b.UserId));
     }
 
     [Fact]
@@ -201,7 +201,7 @@ public sealed class CasualMatchmakingHarnessTests
 
         await b.FinAsync();
 
-        await a.ExpectAsync(12116, "cancel notify");
+        await a.ExpectAsync(12123, "match lost");
         await Task.Delay(TimeSpan.FromSeconds(4));
         Assert.DoesNotContain(a.Received, r => r.Id is 12105 or 12119);
     }
@@ -451,8 +451,8 @@ public sealed class CasualMatchmakingHarnessTests
 
         await CasualFlow.QueueAsync(b, desiredRole: 11, finAfterMatchFormed: true);
 
-        // b left right after the match formed: a is told (12116) and gets no stale 12105/12119; b gets none either.
-        await a.ExpectAsync(12116, "cancel notify", TimeSpan.FromSeconds(5));
+        // b left right after the match formed: a is told (12123) and gets no stale 12105/12119; b gets none either.
+        await a.ExpectAsync(12123, "match lost", TimeSpan.FromSeconds(5));
         await Task.Delay(TimeSpan.FromSeconds(3));
         Assert.DoesNotContain(a.Received, r => r.Id is 12105 or 12119);
 
@@ -461,8 +461,14 @@ public sealed class CasualMatchmakingHarnessTests
             () => b.ExpectAsync(12105, "must not arrive", TimeSpan.FromSeconds(4)));
         Assert.DoesNotContain(b.Received, r => r.Id is 12105 or 12119);
 
+        // a is still in the queue: the next player gets a match with it.
         using var c = await server.ConnectAsync("client3", 3);
         await CasualFlow.QueueAsync(c, desiredRole: 11);
+        foreach (var client in new[] { a, c })
+        {
+            var found = await client.ExpectAsync(12105, "next match found", TimeSpan.FromSeconds(15));
+            Assert.Equal([a.UserId, c.UserId], found.Data["roleList"]!.AsArray().Select(r => (string?)r!["userId"]).Order());
+        }
     }
 
     /// <summary>Acceptance (C1): after match found, the n humans attach to one connection room on the session
