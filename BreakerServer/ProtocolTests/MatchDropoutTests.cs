@@ -113,6 +113,40 @@ public sealed class MatchDropoutTests
         Assert.True(matchmaking.HasConnectionRoom(User(4)));
     }
 
+    // battle/result ends the battle for one player at a time. Neither that player nor the rest may be taken for missing.
+    [Fact]
+    public void FinishedMatch_NoDeadline()
+    {
+        var (matchmaking, rooms) = Create(matchSize: 2);
+        Queue(matchmaking, 1);
+        Queue(matchmaking, 2);
+        Attach(matchmaking, rooms, 1);
+        Attach(matchmaking, rooms, 2);
+        matchmaking.StartBattle(User(1), User(1));
+
+        foreach (var i in new[] { 1, 2 })
+        {
+            matchmaking.CompleteBattle(User(i));
+            Assert.Empty(matchmaking.Tick(DateTimeOffset.UtcNow.AddHours(1)));
+        }
+    }
+
+    // Bots never connect: only the humans count.
+    [Fact]
+    public void MatchFilledWithBots_NoDeadlineOnceTheHumanConnected()
+    {
+        var (matchmaking, rooms) = Create(matchSize: 8, fillWithBots: true);
+        Queue(matchmaking, 1);
+        var formed = DateTimeOffset.UtcNow.AddSeconds(31);
+        Assert.Contains(matchmaking.Tick(formed), x => x.SubId == 12105);
+        Attach(matchmaking, rooms, 1);
+
+        Assert.Empty(matchmaking.Tick(formed + AfterDeadline));
+        matchmaking.StartBattle(User(1), User(1));
+        matchmaking.CompleteBattle(User(1));
+        Assert.Empty(matchmaking.Tick(formed.AddHours(1)));
+    }
+
     // 12116 names a room, not a player: the leaver's whole party goes back to it (FUN_140803190).
     [Fact]
     public void PartyMateLeaves_ThePartyStopsSearching()
@@ -132,10 +166,10 @@ public sealed class MatchDropoutTests
         Assert.True(matchmaking.IsQueued(User(3)));
     }
 
-    private static (MatchmakingCoordinator, ConnectionRoomCoordinator) Create(int matchSize)
+    private static (MatchmakingCoordinator, ConnectionRoomCoordinator) Create(int matchSize, bool fillWithBots = false)
     {
         var matchmaking = new MatchmakingCoordinator(Options.Create(
-            new BreakerOptions { UdpHost = "127.0.0.1", UdpSessionPort = 7102, MatchSize = matchSize }));
+            new BreakerOptions { UdpHost = "127.0.0.1", UdpSessionPort = 7102, MatchSize = matchSize, FillWithBots = fillWithBots }));
         return (matchmaking, new ConnectionRoomCoordinator(matchmaking));
     }
 
