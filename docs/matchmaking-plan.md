@@ -31,7 +31,7 @@ Update it in the same commit as the work, never "later":
 | B. Real-player queue (server) | done (server, synthetic clients; real-client check in E1) | 2026-11-29 |
 | C. Shared connection room (server) | done (server, synthetic clients; real-client check in E1) | 2026-11-30 |
 | D. Bots (DLL) - post-MVP | parked: human-only MVP (decision 2026-11-30); bots stay a testing/debugging option (casual_bots, bots-solo); D1 static pass: host-only bots LIKELY don't sync | 2026-11-30 |
-| E. MVP-1: 2 humans, no bots | in progress (E0 done: first real 2-player match, 3/3 over Tailscale; next E1: a match played to its end, results, requeue) | 2026-11-30 |
+| E. MVP-1: 2 humans, no bots | done (E1: full match, results, requeue, 3/3 with automated clients over Tailscale; E2: cancelling works); follow-ups E3-E6, E8 open | 2026-12-07 |
 | F. MVP: 4 humans, no bots | not started | 2026-11-30 |
 | G. 1.0: up to 8 humans | not started | 2026-11-29 |
 | H. Harness additions | in progress | 2026-11-29 |
@@ -122,7 +122,7 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
   - [x] Non-hosts get 22100 only after the host's SDP - done 2026-11-30, branch mm-e0. Live: with 22100 to everyone on the last attach the non-host sent 22002 {isInterrupted:1} within ~0.5 s, left and showed 320001612 (run `F:\sandbox\runs\20261130-095711`); with the host's 22104 first it stayed and reached the P2P session layer (cmd 104; run `20261130-103307`, env-flag experiment). Now: the 22000 sender is the host and gets 22100 with the last attach; each non-host gets 22104 (host SDP) then 22100 after the host's first 22004 once all joined; a non-host attaching after the host's 22004 gets the stored SDP with its reply; a room with no 22000 keeps 22100-to-all. PlayersMode_NonHostsGetAllJoinedOnlyAfterHostSdp (n = 2, 4, 8; red before: a non-host got 22100 before the host's 22004), ConnectionRoomCoordinatorTests.HostSdpAfterAllJoined_ReleasesAllJoinedToNonHosts / HostSdpBeforeLastAttach_LateJoinersGetTheStoredSdpThenAllJoined; suite 188 passed
   - [ ] C6 session-room commands with live id lengths (104 done; 103/19/24/127 and the 127 mesh push still use 18-char uids and the 52-char room id) - new 2026-11-30. 104 done 2026-11-30, branch mm-e0: the room id after byte 0 is read without a length prefix (live `<battleRoomId>-conn`, or the legacy 52-char id), then the recipient block and the message; outgoing push unchanged. ConnectionRoomCoordinatorTests.RoomMessage_LiveLayout_RelaysToTheNamedRecipient (live bytes from run `F:\sandbox\runs\20261130-104027`, vm1 server.log 845-853; red before: "Invalid room-message recipient block") and RoomMessage_UnknownRoomId_IsRejected; suite 190 passed. 127 done 2026-11-30, branch mm-e0: no response; every inbound 127 pushes 127 (v1, 0xFF) to every member with the room's 48 random key bytes + (32-char id, Base64 [server-seen ip:port, local addresses]) pairs; old BuildMesh removed. ConnectionRoomCoordinatorTests.StartP2PSync_* and harness PlayersMode_StartP2PSync_PushesEveryMembersAddressesToEveryMember (red before: no push); suite 194 passed. 103 done 2026-11-30, branch mm-e0: 103 is RoomBroadcast (not RegisterMemberId): [reliable][room id, no length][message] -> 103 push (v1, 0xFF, sender's reliable flag) of U32(len)+message to every other member, no response. RoomBroadcast_LiveRoomId_PushesTheMessageToTheOtherMembers (red before: "Invalid member-ID registration") and RoomBroadcast_UnknownRoomId_IsRejected; suite 196 passed. Partly done 2026-11-30: 19/24 (and cmd 11) still use 18-char uids and the 52-char room id
   - [x] Heartbeat (cmd 1) reads bytes 0-7 as the client's clock and stores the client's addresses - done 2026-11-30, branch mm-e0. The old `A0 01 00 00` marker check never matched the live clock (`A2 01 00 00` since 21 Nov), so no address was stored. Now: local addresses from the text list after the time + the server-seen `ip:port` (the reply text) go to the connection room for the 127 push; the reply echoes the 8 time bytes. Harness test PlayersMode_Heartbeat_StoresTheServerSeenAndLocalAddresses (red before: reply echoed `A0`, not `A2`); suite 191 passed. Research log E0 entry, "P2P bootstrap"
-- [ ] E1 2 humans, no bots, through the casual queue on 2 VMs over Tailscale: a match played to its end, results on both, requeue - 3 in a row (bots dropped from E1: decision 2026-11-30)
+- [x] E1 2 humans, no bots, through the casual queue on 2 VMs over Tailscale: a match played to its end, results on both, requeue - 3 in a row (bots dropped from E1: decision 2026-11-30) - done 2026-12-07, branch mm-e1 (deployed build de8b834): runs `20261207-074523`, `20261207-080957`, `20261207-083434` in `F:\sandbox\runs`, every rung passed; the second match also started for both clients in each
   (real-client checks from B's final review: client accepts 12105 battleRoomId differing from its 13017 battleRoomId; how the client reacts to 12116; the 1.5 s / 1 s match-found delays)
   - Real-client checks from C's final review (`.superpowers/sdd/2026-11-30-connection-room/final-review.md`, I1; all provisional rulings):
     - the client accepts the 22104 SDP push (alternative: a 12102 re-push), including the `"` escaping of the forwarded `sdpData`;
@@ -133,6 +133,19 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
     - cmd 103 / 127 left unanswered: does the client wait for them;
     - failure signal: server log line `no match or room, single-player answer` for a matched player = room lookup missed, the client got a solo 22100;
     - watch item: a player stuck on "establishing connection" because another human never attached or dropped (see C5).
+  - Found on the way (2026-12-07, research "2026-12-07 - E1"):
+    - [x] failed HTTP requests were logged as 200 - f0962e1
+    - [x] only the first member's battle was started on the server - 98f4e98
+    - [x] error 320422601 after the match: 13001 without the room's data - f665c23
+    - [x] INVALID BATTLE: empty score list in the `battle/result` reply - 773cfe6
+    - [x] NETWORK CONNECTION ERROR for the Raider after the match: our answer was faster than the game closes its old connection - de8b834; 4 of 4 full matches without it (2 of 2 with it before)
+    - [x] E2 cancelling matchmaking hung on "Connecting...": the game also waits for a 12116 for its own room, and crashed on our member list (plain ids instead of `{userId}` objects) - done 2026-12-07, b8a111d + be7a3eb, live 3/3 Raider, 2/2 Survivor, `F:\sandbox\runs\probe-cancel2`
+    - [ ] E8 live check: one player leaves a found match before the battle. The other gets 12116 (its old format would have crashed the game); the server puts that player back in its room, but the game ignores a 12116 for another room in `sub_140803190`, so it may keep searching while the server no longer counts it. Check together with C5
+    - [ ] E3 real scores: they are in the encrypted argument 4 of `battle/result`; today everyone gets `category_result` 50
+    - [ ] E4 the server keeps resending to matching sessions whose client is gone
+    - [ ] E5 the lobby's news image answers 500 (image missing from our build output)
+    - [ ] E6 the game crashes in `ucrtbase.dll` when the harness closes it with Alt+F4 (every full run so far; the results are in by then)
+    - [x] E7 `AccountTokenSecret_ServersStartingTogether_ShareOneSecret` failed at random: two servers starting together on Linux could each keep their own secret - done 2026-12-07, a1cb5f7 (lock file; the test repeats the race 50 times)
 
 ## F. MVP: 4 humans, no bots
 
@@ -157,7 +170,7 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
 - [ ] H3 Build check: record game build + DLL hash per run; hooks refuse addresses from another build
 - [ ] H4 pktmon capture per VM for P2P rungs; P2P rung = packets both ways between every pair of players
 - [ ] H5 `-Scenario protocol` runs the 2/4/8-client tests as separate rungs
-- [ ] H6 In-match input loop for automated clients (move/jump on a timer) so they aren't idle; first find what `ProtocolRequestCasualReportAFK` does and make the server accept it without kicking - needed for E1 (decision 2026-11-30)
+- [x] H6 In-match input loop for automated clients (move/jump on a timer) so they aren't idle; first find what `ProtocolRequestCasualReportAFK` does and make the server accept it without kicking - needed for E1 (decision 2026-11-30) - done 2026-12-07, `harness.ps1 -Scenario players-duo -FullMatch`, 0 x 22003 in the three E1 runs. The game itself removes an idle player after about 2 minutes; the server's answer does not prevent it
 
 ## Done log
 
@@ -172,3 +185,4 @@ Parked 2026-11-30 (project lead): the MVP is human-only. Bots stay available for
 | 2026-11-30 | Merged mm-e0 + mm-b8c5 (B8) into matchmaking-new, tooling players-duo into its matchmaking-new; 199 tests (3 uncached runs), players-duo pass on the merged build | run 20261130-163844 |
 | 2026-11-30 | PR #8 opened into main (DB-Breakers-Legacy/Breaker-Server): one squashed commit of matchmaking-new after a secrets/correctness review; CI build-and-test passed | PR #8 |
 | 2026-11-30 | PR review fixes: UDP game messages must claim the user the session keys were issued to (I3); ids/data/hex redacted in logs unless BREAKER_LOG_SENSITIVE=1 (I2); recipient-length overflow (M1). 201 tests; live players-duo pass with all 4 sessions bound | run 20261130-171616 |
+| 2026-12-07 | E1: two automated clients play a full match, both see results, both queue again and start a second match, 3/3 | mm-e1 de8b834, runs 20261207-074523, -080957, -083434 |

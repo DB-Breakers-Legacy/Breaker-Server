@@ -66,6 +66,12 @@ public sealed class MatchmakingCoordinator(
     private readonly object _sync = new();
     private readonly Dictionary<string, Player> _players = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _activeBattles = new(StringComparer.Ordinal);
+    // battleId -> members in group order and whose battle/result arrived. Kept apart from _players: the result
+    // screens ask after the host's matching session closed and after each player's battle completed.
+    private readonly Dictionary<string, BattleResults> _battleResults = new(StringComparer.Ordinal);
+    private static readonly TimeSpan BattleResultsLifetime = TimeSpan.FromHours(1);
+
+    private sealed record BattleResults(DateTimeOffset StartedAt, string[] Members, HashSet<string> Reported);
 
     public int QueueCount
     {
@@ -178,6 +184,8 @@ public sealed class MatchmakingCoordinator(
         }
     }
 
+    /// <summary>battle/start. The live game sends it from the host only (run 20261207-022644), so it starts the battle
+    /// for every member: from here on a member who leaves or closes a session does not cancel the match.</summary>
     public string StartBattle(string userId, string leader)
     {
         lock (_sync)
@@ -188,9 +196,38 @@ public sealed class MatchmakingCoordinator(
             if (!_activeBattles.TryGetValue(userId, out var battleId))
             {
                 battleId = $"{leader}_{DateTimeOffset.Now:yyyyMMddHHmmss}";
-                _activeBattles[userId] = battleId;
+                var members = _players[userId].Group!.Members.Select(x => x.UserId).ToArray();
+                foreach (var member in members)
+                    _activeBattles.TryAdd(member, battleId);
+
+                var now = DateTimeOffset.UtcNow;
+                foreach (var old in _battleResults.Where(x => now - x.Value.StartedAt > BattleResultsLifetime).ToArray())
+                    _battleResults.Remove(old.Key);
+                _battleResults[battleId] = new BattleResults(now, members, []);
             }
             return battleId;
+        }
+    }
+
+    /// <summary>The user's battle/result arrived. Ignored for an unknown battle or a user who was not in it.</summary>
+    public void ReportBattleResult(string battleId, string userId)
+    {
+        lock (_sync)
+        {
+            if (_battleResults.TryGetValue(battleId, out var battle) && battle.Members.Contains(userId))
+                battle.Reported.Add(userId);
+        }
+    }
+
+    /// <summary>Every member of the battle and whether their battle/result arrived. Empty for an unknown battle or a
+    /// user who was not in it (the ids are login tokens, so only members may see them).</summary>
+    public IReadOnlyList<(string UserId, bool Reported)> GetBattleResults(string battleId, string userId)
+    {
+        lock (_sync)
+        {
+            return _battleResults.TryGetValue(battleId, out var battle) && battle.Members.Contains(userId)
+                ? battle.Members.Select(x => (x, battle.Reported.Contains(x))).ToArray()
+                : [];
         }
     }
 
@@ -256,13 +293,7 @@ public sealed class MatchmakingCoordinator(
             group.Members.Remove(member);
             member.Group = null;
             member.Completed = false;
-            output.Add(Push(member, 12116, new
-            {
-                status = 0,
-                battleRoomId = group.BattleRoomId,
-                cancelPrivateRoomId = leaver.RoomId,
-                cancelPrivateRoomMemberList = new[] { leaver.UserId }
-            }));
+            output.Add(CancelNotice(member, group.BattleRoomId, leaver));
         }
         return output;
     }
@@ -282,17 +313,33 @@ public sealed class MatchmakingCoordinator(
     }
 
     // 12026: leave the queue but stay in the party room. In a formed match this dissolves it like a leave.
+    // The canceller gets a 12116 too: the game stays on "Connecting..." until it has both 13026 and a 12116 whose
+    // cancelPrivateRoomId is its own room (FUN_140812700, FUN_140812570; live 2026-12-07).
     private IReadOnlyList<OutgoingCsms> CancelMatching(CsmsPacket request)
     {
         var player = Refresh(request);
-        var output = new List<OutgoingCsms>();
+        var output = new List<OutgoingCsms> { Response(player, 13026, new { status = 0 }) };
+        var battleRoomId = player.Group?.BattleRoomId ?? player.BattleRoomId;
         if (!_activeBattles.ContainsKey(player.UserId) && player.Group is { } group)
             output.AddRange(Dissolve(group, player));
         if (player.Group is null)
+        {
             player.Completed = false;
-        output.Insert(0, Response(player, 13026, new { status = 0 }));
+            output.Add(CancelNotice(player, battleRoomId, player));
+        }
         return output;
     }
+
+    // The member list holds {userId} objects (reader FUN_14079f990). A plain id string crashes the game: it parses the
+    // digits as JSON and looks up "userId" in a number (live 2026-12-07, access violation in FUN_140362150).
+    private static OutgoingCsms CancelNotice(Player target, string battleRoomId, Player canceller) =>
+        Push(target, 12116, new
+        {
+            status = 0,
+            battleRoomId,
+            cancelPrivateRoomId = canceller.RoomId,
+            cancelPrivateRoomMemberList = new[] { new { userId = canceller.UserId } }
+        });
 
     public void Expire(DateTimeOffset now)
     {
@@ -337,53 +384,57 @@ public sealed class MatchmakingCoordinator(
 
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
-        // The bots-mode 13000 body; the member list follows on the role request.
-        var created = new List<OutgoingCsms>
-        {
-            Response(player, 13000, new
-            {
-                status = 0,
-                roomId = player.RoomId,
-                roomKey = "0000",
-                roomData = new { gameRule },
-                rivalBot = 1,
-                normalRule = 1,
-                coolDown = 1
-            })
-        };
+        // The member list follows on the role request.
+        var created = new List<OutgoingCsms> { RoomEntered(player, 13000, gameRule) };
         created.AddRange(notices);
         return created;
     }
 
+    // The 13000/13001 body (as in bots mode). The client's 13001 reader (sub_140795BB0) rejects a status 0 without
+    // roomId, roomKey and roomData; live, the client then dropped the matching server (error 320422601).
+    private static OutgoingCsms RoomEntered(Player player, uint subId, int gameRule) =>
+        Response(player, subId, new
+        {
+            status = 0,
+            roomId = player.RoomId,
+            roomKey = "0000",
+            roomData = new { gameRule },
+            rivalBot = 1,
+            normalRule = 1,
+            coolDown = 1
+        });
+
+    // 12001: join someone's party room, or come back to your own. After a match the game rejoins its old room by
+    // itself (live run 20261207-022644), and by then that room is gone (the host's matching session closed at battle
+    // start) or still holds the finished match. So a room nobody else is in is made anew under the same id.
+    // shortcut: joining a friend's room that no longer exists also gives you a room of your own, not an error.
     private IReadOnlyList<OutgoingCsms> Join(CsmsPacket request)
     {
         using var data = JsonDocument.Parse(request.Data);
         var roomId = StringProperty(data.RootElement, "roomId");
-        var owner = _players.Values.FirstOrDefault(x => x.RoomId == roomId)
-            ?? throw new InvalidDataException("The requested matchmaking room does not exist.");
-        if (owner.UserId == request.UserId)
-        {
-            var self = RoomPages(owner, owner);
-            self.Add(Response(owner, 13001, new { status = 0 }));
-            return self;
-        }
-
-        var notices = DropForRejoin(request.UserId);
+        if (roomId.Length == 0)
+            throw new InvalidDataException("A room join needs a roomId.");
         var player = new Player(request.UserId, request.Platform)
         {
-            RoomId = owner.RoomId,
-            RoomOwnerId = owner.RoomOwnerId,
-            RoomMembers = owner.RoomMembers,
+            RoomId = roomId,
             SdpData = StringProperty(data.RootElement, "sdpData")
         };
         player.UserData = NewUserData(data.RootElement, player);
+
+        // Only after the body parsed, as in Create.
+        var notices = DropForRejoin(request.UserId);
+        if (_players.Values.FirstOrDefault(x => x.RoomId == roomId) is { } roommate)
+        {
+            player.RoomOwnerId = roommate.RoomOwnerId;
+            player.RoomMembers = roommate.RoomMembers;
+        }
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
 
         var output = new List<OutgoingCsms>();
         foreach (var member in player.RoomMembers)
             output.AddRange(RoomPages(member, player));
-        output.Add(Response(player, 13001, new { status = 0 }));
+        output.Add(RoomEntered(player, 13001, gameRule: 0));   // 12001 carries no gameRule; casual is 0
         output.AddRange(notices);
         return output;
     }

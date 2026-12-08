@@ -11,6 +11,7 @@ namespace BreakerServer.Endpoints;
 public static class ApiEndpoints
 {
     private const int AdjustmentDataVersion = 2;
+    private static readonly TimeSpan MatchingReconnectGrace = TimeSpan.FromMilliseconds(500);
 
     public static IEndpointRouteBuilder MapBreakerApi(this IEndpointRouteBuilder app)
     {
@@ -123,11 +124,20 @@ public static class ApiEndpoints
             RequestIdentityResolver identity,
             CancellationToken ct) =>
         {
+            // Args [battleId]. One entry per member; -1, -1, [] until that member's battle/result arrived: the game
+            // asks again for up to 10 s (sub_14043E7C0), then marks the player as having no result.
             var body = await MessagePackHttp.ReadAsync(request, ct);
             var userId = CoordinatorUserId(identity, body);
-            if (coordinator.HasConnectionRoom(userId))
-                coordinator.RequireBattle(userId);
-            return responses.Respond(catalog.Get("getBattleMemberResultList"));
+            var results = coordinator.GetBattleResults(BattleIdArgument(body), userId);
+            if (results.Count == 0)   // practice and bot matches are not tracked
+                return responses.Respond(catalog.Get("getBattleMemberResultList"));
+            return responses.Respond(new object?[]
+            {
+                0,
+                results.Select(x => (object?)(x.Reported
+                    ? new object?[] { x.UserId, 0, 0, ScoreCategories() }
+                    : new object?[] { x.UserId, -1, -1, Array.Empty<object?>() })).ToArray()
+            });
         });
 
         api.MapPost("/user/create_user_info", async (
@@ -381,6 +391,12 @@ public static class ApiEndpoints
             // The keys are bound to the caller's login token, so the UDP listener can reject game messages that claim
             // another user (review I3). A request without a resolvable identity gets unbound keys, as before.
             var owner = await TryCoordinatorUserIdAsync(request, identity, ct);
+            // The game connects as soon as this answer is in, but gives up at once while the thread of its previous
+            // matching connection still runs: 65-200 ms after it hung up (FUN_1405958a0, live 2026-12-07). After a match
+            // the Raider's game hangs up and reconnects twice in a row, and a fast answer lost that race:
+            // "NETWORK CONNECTION ERROR", back to the title.
+            // shortcut: a fixed wait; the server can't see when that thread has ended.
+            await Task.Delay(MatchingReconnectGrace, ct);
             // Fresh key set per session (as the official server and the Python reference do), registered so
             // the matching UDP listener can find it by SID. Wire order: SID, AES key, IV, HMAC key.
             // If all four Diarkis keys are configured, that fixed set is used instead (development override).
@@ -697,6 +713,7 @@ public static class ApiEndpoints
             if (raw is not null)
             {
                 var userId = CoordinatorUserId(identity, raw);
+                coordinator.ReportBattleResult(BattleIdArgument(raw), userId);
                 if (coordinator.HasActiveBattle(userId))
                     coordinator.CompleteBattle(userId);
             }
@@ -722,7 +739,7 @@ public static class ApiEndpoints
                 new object?[] { 0, 0, 0, 0 },
                 pass,
                 new object?[] { 1, 1, Array.Empty<object?>(), Array.Empty<object?>() },
-                Array.Empty<object?>(),
+                ScoreCategories(),
                 new object?[] { 0, 0, 0, 0, "2050-12-31 14:59:59" },
                 raiderEntries.ToArray(),
                 1.0,
@@ -730,6 +747,18 @@ public static class ApiEndpoints
             });
         });
     }
+
+    // The battleId, first argument of battle/result and battle/get_battle_member_result_list; "" when absent.
+    private static string BattleIdArgument(object? body) =>
+        ObjectTree.List(body) is { Count: > 1 } parts && ObjectTree.List(parts[1]) is { Count: > 0 } args
+            ? ObjectTree.Text(args[0])
+            : string.Empty;
+
+    // A player's score list. Empty, or only "category_zero_reward", makes the game show INVALID BATTLE
+    // (sub_14043C1E0; live run 20261207-022644).
+    // shortcut: every player gets the base entry official results have (category_result 50). The real points are in
+    // battle/result's encrypted argument 4, which the server cannot read yet.
+    private static object?[] ScoreCategories() => [new object?[] { "category_result", 50 }];
 
     // Official tutorial results (breakers tutorial.pcapng, 2026-10-16), one per stage.
     private static object?[] OrientationResult(int stage) => stage switch

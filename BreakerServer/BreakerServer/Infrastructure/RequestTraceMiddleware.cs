@@ -49,10 +49,17 @@ public sealed class RequestTraceMiddleware(
             context.Response.Body = replyBuffer;
         }
 
+        // A thrown request only gets its status further out (BadRequestMiddleware, Kestrel): here it still reads 200.
+        int? failedStatus = null;
         var stopwatch = Stopwatch.StartNew();
         try
         {
             await next(context);
+        }
+        catch (Exception ex)
+        {
+            failedStatus = BadRequestMiddleware.StatusOf(ex);
+            throw;
         }
         finally
         {
@@ -68,13 +75,14 @@ public sealed class RequestTraceMiddleware(
             stopwatch.Stop();
             var path = context.Request.Path.Value ?? string.Empty;
 
-            if (context.Response.StatusCode >= 400)
+            var status = failedStatus ?? context.Response.StatusCode;
+            if (status >= 400)
             {
                 logger.LogWarning(
                     "HTTP {Method} {Path} -> {StatusCode} ({ElapsedMs}ms)",
                     context.Request.Method,
                     path,
-                    context.Response.StatusCode,
+                    status,
                     stopwatch.ElapsedMilliseconds);
             }
             else
@@ -83,7 +91,7 @@ public sealed class RequestTraceMiddleware(
                     "HTTP {Method} {Path} -> {StatusCode} ({ElapsedMs}ms)",
                     context.Request.Method,
                     path,
-                    context.Response.StatusCode,
+                    status,
                     stopwatch.ElapsedMilliseconds);
             }
         }

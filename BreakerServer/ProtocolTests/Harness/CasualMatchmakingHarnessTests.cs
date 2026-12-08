@@ -185,7 +185,7 @@ public sealed class CasualMatchmakingHarnessTests
         await a.FinAsync();
 
         var cancel = await b.ExpectAsync(12116, "cancel notify");
-        Assert.Equal(a.UserId, (string?)cancel.Data["cancelPrivateRoomMemberList"]![0]);
+        Assert.Equal(a.UserId, (string?)cancel.Data["cancelPrivateRoomMemberList"]![0]!["userId"]);
         await PollAsync(() => server.Coordinator.PlayerCount == 1);
         Assert.False(server.Coordinator.HasConnectionRoom(b.UserId));
     }
@@ -859,7 +859,7 @@ public sealed class CasualMatchmakingHarnessTests
         using var m1 = await ConnectionFlow.AllJoinedAsync(server, n);
         await ConnectionFlow.ExchangeSdpAsync(m1);
 
-        Assert.Equal(0, await ConnectionFlow.FinishAsync(server, m1, closeMatching: true));
+        Assert.Equal(0, await ConnectionFlow.FinishAsync(server, m1, closeMatching: _ => true));
 
         await PollAsync(() => server.ConnectionRooms.RoomCount == 0 && server.ConnectionRooms.MemberCount == 0
             && server.Coordinator.PlayerCount == 0);
@@ -885,7 +885,7 @@ public sealed class CasualMatchmakingHarnessTests
         await using var server = await HarnessServer.StartAsync("players", o => o.MatchSize = 2);
         using var m = await ConnectionFlow.AllJoinedAsync(server, 2);
 
-        Assert.Equal(2, await ConnectionFlow.FinishAsync(server, m, closeMatching: false));
+        Assert.Equal(2, await ConnectionFlow.FinishAsync(server, m, closeMatching: _ => false));
         Assert.Equal(0, server.Coordinator.PlayerCount);
         await PollAsync(() => server.ConnectionRooms.RoomCount == 0);
         Assert.Equal(0, server.ConnectionRooms.RoomCount);
@@ -897,6 +897,41 @@ public sealed class CasualMatchmakingHarnessTests
             Assert.NotEqual(m.BattleRoomId, (string?)found.Data["battleRoomId"]);
         }
         await AssertNoCancelNotifyAsync(m.Matching.Concat(m.Sessions));
+    }
+
+    /// <summary>After a match the game rejoins its own party room by itself: a new matching session sends 12001 with
+    /// the old roomId (live run 20261207-022644). The host's room went with its FIN at battle start; a Survivor's old
+    /// matching session was still open. Every player must get a full 13001, then queue into a second match.</summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task PlayersMode_AfterTheMatch_EveryClientRejoinsItsRoomAndQueuesAgain(int n)
+    {
+        await using var server = await HarnessServer.StartAsync("players", o => o.MatchSize = n);
+        using var m = await ConnectionFlow.AllJoinedAsync(server, n);
+        var rooms = m.Matching.Select(c => (string)c.Received.First(r => r.Id == 13000).Data["roomId"]!).ToList();
+        await ConnectionFlow.FinishAsync(server, m, closeMatching: c => c.UserId == m.HostUserId);
+
+        var again = new List<GameClient>();
+        try
+        {
+            for (var i = 1; i <= n; i++)
+                again.Add(await server.ConnectAsync($"again{i}", i));
+            await Task.WhenAll(again.Select((c, i) =>
+                CasualFlow.QueueAsync(c, desiredRole: i == 0 ? 10 : 11, rejoinRoomId: rooms[i])));
+
+            foreach (var c in again)
+            {
+                var found = await c.ExpectAsync(12105, "second match found", TimeSpan.FromSeconds(15));
+                Assert.NotEqual(m.BattleRoomId, (string?)found.Data["battleRoomId"]);
+                Assert.Equal(n, found.Data["roleList"]!.AsArray().Count);
+            }
+            await AssertNoCancelNotifyAsync(m.Matching.Concat(m.Sessions).Concat(again));
+        }
+        finally
+        {
+            foreach (var c in again) c.Dispose();
+        }
     }
 
     /// <summary>A FIN on the session listener detaches only that player from the connection room: the room stays,
@@ -973,14 +1008,28 @@ internal static class CasualFlow
         ["prac_update"] = false,
     }.ToJsonString();
 
-    /// <summary>Create the party room, ask for a role, publish SDP, begin matchmaking.</summary>
-    public static async Task QueueAsync(GameClient client, int desiredRole, bool finAfterMatchFormed = false)
+    /// <summary>Create the party room (or rejoin <paramref name="rejoinRoomId"/>, as the game does after a match), ask
+    /// for a role, publish SDP, begin matchmaking.</summary>
+    public static async Task QueueAsync(
+        GameClient client, int desiredRole, bool finAfterMatchFormed = false, string? rejoinRoomId = null)
     {
-        await client.SendAsync(12000, CreateBody(client));
-        var created = await client.ExpectAsync(13000, "room create");
+        var body = CreateBody(client);
+        if (rejoinRoomId is not null)
+        {
+            body.Remove("gameRule");
+            body["roomId"] = rejoinRoomId;
+            body["roomKey"] = string.Empty;
+        }
+        await client.SendAsync(rejoinRoomId is null ? 12000 : 12001, body);
+        var created = await client.ExpectAsync(rejoinRoomId is null ? 13000 : 13001, "room create or rejoin");
         Assert.Equal(0, (int?)created.Data["status"]);
+        // The client's readers of 13000 and 13001 reject a status 0 without these three (13001: sub_140795BB0).
         var roomId = (string?)created.Data["roomId"];
-        Assert.False(string.IsNullOrEmpty(roomId), $"[{client.Name}] 13000 had no roomId");
+        Assert.False(string.IsNullOrEmpty(roomId), $"[{client.Name}] {created.Id} had no roomId");
+        Assert.False(string.IsNullOrEmpty((string?)created.Data["roomKey"]), $"[{client.Name}] {created.Id} had no roomKey");
+        Assert.NotNull(created.Data["roomData"]?["gameRule"]);
+        if (rejoinRoomId is not null)
+            Assert.Equal(rejoinRoomId, roomId);
 
         await client.SendAsync(12012, new JsonObject { ["desiredRole"] = desiredRole, ["desiredStageId"] = "unselected" });
         await client.ExpectAsync(13012, "role request");
