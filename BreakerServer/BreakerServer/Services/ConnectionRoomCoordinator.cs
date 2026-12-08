@@ -244,6 +244,7 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
             if (!room.Attached.Contains(request.UserId))
                 room.Attached.Add(request.UserId);
         }
+        matchmaking.SetConnected(request.UserId, room.ConnectionRoomId, true);
         if (responseId == 23000)
             room.HostUserId ??= request.UserId;
 
@@ -423,6 +424,9 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
     private void Leave(Room room, Member member, string reason)
     {
         room.Members.Remove(member);
+        // Before everyone joined, the match's connect deadline counts it as missing again.
+        if (!room.AllJoined)
+            matchmaking.SetConnected(member.UserId, room.ConnectionRoomId, false);
         if (room.Members.Count == 0)
             _rooms.Remove(room.ConnectionRoomId);
         logger?.LogInformation("Connection room {ConnectionRoomId}: {User} left ({Reason}), {Members} remain{Removed}",
