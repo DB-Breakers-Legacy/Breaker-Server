@@ -31,7 +31,7 @@ namespace BreakerServer.Network;
 ///   attach to one connection room per match through <see cref="ConnectionRoomCoordinator"/> (22xxx, session
 ///   listener, which also relays room commands). Both use the live GameMessage frame, as bots mode does; every
 ///   frame to a player reuses that player's latest request header. Players-mode 22xxx is never redirected.
-/// Practice (32000 / 42000) always uses the practice-room flow.
+/// Practice (32000 / 42000) uses the practice-room flow in "bots" mode and the coordinators in "players" mode.
 /// </summary>
 public sealed class DiarkisUdpService(
     IOptions<BreakerOptions> options,
@@ -76,6 +76,7 @@ public sealed class DiarkisUdpService(
             System.Globalization.CultureInfo.InvariantCulture, out var autofillSeconds) && autofillSeconds >= 0 ? autofillSeconds : 1);
     private const ushort CmdRoomLeave = 102;                     // 0x0066, Diarkis built-in room command (ver 1)
     private const ushort CmdRoomRegister = 115;                 // 0x0073, Diarkis built-in room command (ver 1)
+    private const ushort CmdMemberStatus = 60000;
     private const ushort CmdPracticeConnection = 42000;         // 0xA410, connection room 42xxx -> 43xxx (session listener)
     // Captures show exactly two hole-punch requests per matching session (UdpPort, then UdpSessionPort).
     // Answering every "done" with a new request loops forever (seen live on 2026-11-10).
@@ -423,22 +424,21 @@ public sealed class DiarkisUdpService(
             _name, command, version, plaintext.Length, session.Sid,
             result.Note.Length == 0 ? string.Empty : $" note={result.Note}");
 
-        // "players" mode: casual matchmaking and its connection room go to the coordinators; room commands
-        // from a player they placed in a connection room are relayed there. Practice players are never in
-        // those rooms, so their room commands keep the practice handling below.
+        // "players" mode: casual and practice rooms plus their connection rooms go to the coordinators, room
+        // commands from anyone they put in a connection room get relayed there.
         if (_realPlayers)
         {
-            if (command == CmdCasualRoom && coordinator is not null)
+            if (command is CmdCasualRoom or CmdPracticeRoom && coordinator is not null)
             {
-                await HandleCasualPlayersAsync(udp, session, version, plaintext, ct);
+                await HandleCasualPlayersAsync(udp, session, command, version, plaintext, ct);
                 return;
             }
 
             // The connection room (22xxx) on the live GameMessage frame, never redirected. A 0x55F0 that is not
             // a game message falls through to the probe redirect below.
-            if (command == CmdCasualConnection && sessionListener && IsGameMessage(plaintext))
+            if (command is CmdCasualConnection or CmdPracticeConnection && sessionListener && IsGameMessage(plaintext))
             {
-                await HandleConnectionPlayersAsync(udp, session, version, plaintext, ct);
+                await HandleConnectionPlayersAsync(udp, session, command, version, plaintext, ct);
                 return;
             }
 
@@ -479,6 +479,9 @@ public sealed class DiarkisUdpService(
                 return;
             case CmdPracticeConnection:
                 await HandlePracticeConnectionAsync(udp, session, version, plaintext, ct);
+                return;
+            case CmdMemberStatus:
+                await HandleMemberStatusAsync(udp, session, version, plaintext, ct);
                 return;
             case CmdRoomLeave when version == 1:
                 // Diarkis built-in RoomLeave (ver 1, cmd 102), sent twice when a match ends (room id + user id,
@@ -939,6 +942,36 @@ public sealed class DiarkisUdpService(
         return new JsonArray(new JsonObject { ["userId"] = playerUserId, ["role"] = playerRole });
     }
 
+    private async Task HandleMemberStatusAsync(UdpClient udp, Session session, byte version, byte[] plaintext, CancellationToken ct)
+    {
+        GameMessage request;
+        try
+        {
+            request = GameMessage.Parse(plaintext);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or MessagePackSerializationException)
+        {
+            logger.LogWarning(ex, "Diarkis {Listener} member status: unreadable game message", _name);
+            return;
+        }
+
+        var ids = JsonNode.Parse(request.Data)!["useridList"]!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
+        var results = new JsonArray();
+        lock (_gate)
+        {
+            foreach (var id in ids)
+                results.Add(new JsonObject
+                {
+                    ["userId"] = id,
+                    ["userStatus"] = _sessions.Values.Any(s => s.UserId == id || s.BoundUser == id) ? 1 : 0
+                });
+        }
+
+        var json = new JsonObject { ["status"] = 0, ["resultList"] = results }.ToJsonString();
+        logger.LogInformation("Member status reply data={Data}", json);
+        await SendDatAsync(udp, session, CmdMemberStatus, version, 0x01, request.Reply(request.Id + 1000, json), ct);
+    }
+
     private static bool IsGameMessage(byte[] plaintext) =>
         plaintext.Length >= 4 && plaintext[0] == (byte)'C' && plaintext[1] == (byte)'S' && plaintext[2] == (byte)'M' && plaintext[3] == (byte)'S';
 
@@ -1035,9 +1068,9 @@ public sealed class DiarkisUdpService(
     // Casual matchmaking (12xxx) for real players, on the live GameMessage frame like bots mode. The coordinator
     // decides what to send; every frame to a target reuses that target's latest request header (user id, serial).
     private async Task HandleCasualPlayersAsync(
-        UdpClient udp, Session session, byte version, byte[] plaintext, CancellationToken ct)
+        UdpClient udp, Session session, ushort command, byte version, byte[] plaintext, CancellationToken ct)
     {
-        CaptureCommand(CmdCasualRoom, version, plaintext);
+        CaptureCommand(command, version, plaintext);
         GameMessage msg;
         try
         {
@@ -1067,7 +1100,7 @@ public sealed class DiarkisUdpService(
         {
             // Never leave the client waiting: answer a rejected casual request with a plain status 0.
             logger.LogWarning(ex, "Diarkis {Listener} casual request {Id} rejected; answering status 0", _name, msg.Id);
-            if (msg.Id is >= 12000 and <= 12099)
+            if (msg.Id - command is >= 0 and <= 99)
                 await TrySendCasualAsync(udp,
                     new OutgoingCsms(msg.UserId, 3, (uint)msg.Id + 1000, "{\"status\":0}", Push: false), ct);
             return;
@@ -1133,7 +1166,8 @@ public sealed class DiarkisUdpService(
                 }
 
                 logger.LogInformation("Casual send id={Id} user={User} data={Data}", message.SubId, SensitiveLog.Id(message.TargetUserId), SensitiveLog.Data(message.Data));
-                await SendDatAsync(udp, target, CmdCasualRoom, target.LastCasualVersion, 0x01, header.Reply((int)message.SubId, message.Data), ct);
+                await SendDatAsync(udp, target, message.SubId >= 30000 ? CmdPracticeRoom : CmdCasualRoom, target.LastCasualVersion, 0x01,
+                    header.Reply((int)message.SubId, message.Data), ct);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1147,7 +1181,7 @@ public sealed class DiarkisUdpService(
     // send; every frame to a target reuses that target's latest 22xxx header. A player the coordinator does not
     // know (no match, no room) gets the live-accepted single-player answer of bots mode.
     private async Task HandleConnectionPlayersAsync(
-        UdpClient udp, Session session, byte version, byte[] plaintext, CancellationToken ct)
+        UdpClient udp, Session session, ushort command, byte version, byte[] plaintext, CancellationToken ct)
     {
         GameMessage msg;
         try
@@ -1156,7 +1190,7 @@ public sealed class DiarkisUdpService(
         }
         catch (Exception ex) when (ex is InvalidDataException or MessagePackSerializationException)
         {
-            CaptureCommand(CmdCasualConnection, version, plaintext);
+            CaptureCommand(command, version, plaintext);
             logger.LogWarning(ex, "Diarkis {Listener} connection room: unreadable game message", _name);
             return;
         }
@@ -1175,11 +1209,11 @@ public sealed class DiarkisUdpService(
         {
             logger.LogInformation("Connection request id={Id} from {User}: no match or room, single-player answer",
                 msg.Id, ShortId(msg.UserId));
-            await HandlePracticeConnectionAsync(udp, session, version, plaintext, ct, CmdCasualConnection);   // captures it
+            await HandlePracticeConnectionAsync(udp, session, version, plaintext, ct, command);   // captures it
             return;
         }
 
-        CaptureCommand(CmdCasualConnection, version, plaintext);
+        CaptureCommand(command, version, plaintext);
         IReadOnlyList<OutgoingCsms> messages;
         try
         {
@@ -1191,7 +1225,7 @@ public sealed class DiarkisUdpService(
         {
             // Never leave the client waiting: answer a rejected connection request with a plain status 0.
             logger.LogWarning(ex, "Diarkis {Listener} connection request {Id} rejected; answering status 0", _name, msg.Id);
-            if (msg.Id is >= 22000 and <= 22099)
+            if (msg.Id - command is >= 0 and <= 99)
                 await SendConnectionAsync(udp,
                     [new OutgoingCsms(msg.UserId, 3, (uint)msg.Id + 1000, "{\"status\":0}", Push: false)], ct);
             return;
@@ -1221,7 +1255,7 @@ public sealed class DiarkisUdpService(
                     logger.LogInformation("Connection send id={Id} user={User} bytes={Length}",
                         message.SubId, ShortId(message.TargetUserId), message.Data.Length);
                     logger.LogDebug("Connection send id={Id} data={Data}", message.SubId, message.Data);
-                    await SendDatAsync(udp, target, CmdCasualConnection, target.LastConnectionVersion, 0x01,
+                    await SendDatAsync(udp, target, message.SubId >= 40000 ? CmdPracticeConnection : CmdCasualConnection, target.LastConnectionVersion, 0x01,
                         header.Reply((int)message.SubId, message.Data), ct);
                 }
             }

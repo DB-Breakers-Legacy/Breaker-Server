@@ -540,6 +540,38 @@ public sealed class DiarkisUdpServiceTests
     }
 
     [Fact]
+    public async Task MemberStatusMarksUsersWithALiveSessionOnline()
+    {
+        var registry = new SessionKeyRegistry();
+        var issued = registry.Create("100000000000000001");
+        await using var harness = await Harness.StartAsync(registry, sessionListener: false);
+        var sid = Convert.FromHexString(issued.Sid);
+        registry.TryResolve(sid, out var keys);
+
+        await harness.SendAndReceiveAsync(DiarkisPacketFactory.Combine(DatagramHeader.Pack(0, 2), sid));
+        await harness.SendAsync(ClientDat(0, 0x0001, sid, InitPlaintext, keys!));
+        var request = CsmsCodec.BuildRequest("100000000000000001", 3, 60000, "{\"useridList\":[\"100000000000000001\",\"100000000000000002\"]}");
+        await harness.SendAsync(ClientDat(1, 60000, sid, request, keys!));
+
+        while (true)
+        {
+            var packet = await harness.ReceiveAsync();
+            if (DatagramHeader.Parse(packet).PacketType == 4)
+                continue;
+            var (command, _, plaintext) = Open(packet, keys!);
+            if (command != 60000)
+                continue;
+
+            var reply = GameMessage.Parse(plaintext);
+            Assert.Equal(61000, reply.Id);
+            Assert.Equal(
+                "{\"status\":0,\"resultList\":[{\"userId\":\"100000000000000001\",\"userStatus\":1},{\"userId\":\"100000000000000002\",\"userStatus\":0}]}",
+                reply.Data);
+            return;
+        }
+    }
+
+    [Fact]
     public async Task ClientResendIsAcknowledgedButNotProcessedTwice()
     {
         var registry = new SessionKeyRegistry();

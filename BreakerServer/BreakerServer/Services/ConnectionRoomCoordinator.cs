@@ -104,20 +104,24 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
 
     public IReadOnlyList<OutgoingCsms> Handle(CsmsPacket request)
     {
+        // Practice (42xxx) is the same thing 20000 higher, so it's handled as 22xxx and shifted back after.
+        var offset = request.SubId >= 40000 ? 20000u : 0;
+        var casual = request with { SubId = request.SubId - offset };
         lock (_sync)
         {
-            return request.SubId switch
+            IReadOnlyList<OutgoingCsms> output = casual.SubId switch
             {
                 // The 22000 sender is the host: non-hosts (22001) get 22100 only after the host's SDP.
-                22000 => Attach(request, 23000),
-                22001 => Attach(request, 23001),
-                22004 => UpdateSdp(request),
-                22002 => ReportBattleFinish(request),
-                22005 => CheckBattleFinish(request),
+                22000 => Attach(casual, 23000),
+                22001 => Attach(casual, 23001),
+                22004 => UpdateSdp(casual),
+                22002 => ReportBattleFinish(casual),
+                22005 => CheckBattleFinish(casual),
                 // Every 22000-22099 request gets a reply (e.g. 22003 ReportAFK).
-                >= 22000 and <= 22099 => Unhandled(request),
+                >= 22000 and <= 22099 => Unhandled(casual),
                 _ => throw new InvalidDataException($"Unsupported connection-room sub-ID {request.SubId}.")
             };
+            return output.Select(x => x with { SubId = x.SubId + offset }).ToArray();
         }
     }
 

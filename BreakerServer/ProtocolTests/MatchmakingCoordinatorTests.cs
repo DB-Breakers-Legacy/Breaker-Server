@@ -512,6 +512,156 @@ public sealed class MatchmakingCoordinatorTests
         Assert.DoesNotContain(second, x => x.SubId == 12105);
     }
 
+    [Fact]
+    public void FriendJoinsThePracticeRoomAndBothGetTheMemberList()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = Property(coordinator.Handle(Request(UserId(1), 32000, CreateData(1)))[0].Data, "roomId").GetString()!;
+
+        var joined = coordinator.Handle(Request(UserId(2), 32001, JoinData(2, roomId)));
+
+        Assert.Equal(33001U, joined[^1].SubId);
+        Assert.Equal(roomId, Property(joined[^1].Data, "roomId").GetString());
+        var pages = joined.Where(x => x.SubId == 32101).ToArray();
+        Assert.Equal(4, pages.Length);
+        Assert.Equal([UserId(1), UserId(1), UserId(2), UserId(2)], pages.Select(x => x.TargetUserId).ToArray());
+        Assert.All(pages, x => Assert.Equal(UserId(1), Property(x.Data, "roomOwnerUserId").GetString()));
+        Assert.All(pages, x => Assert.Equal(2, Property(x.Data, "total").GetInt32()));
+        Assert.DoesNotContain(joined, x => x.SubId < 30000);
+    }
+
+    [Fact]
+    public void OpeningThePracticeRoomStartsTheMatchForEveryMember()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+        coordinator.Handle(Request(UserId(1), 32012, "{\"desiredRole\":1,\"desiredStageId\":\"2000\"}"));
+        coordinator.Handle(Request(UserId(2), 32012, "{\"desiredRole\":0,\"desiredStageId\":\"unselected\"}"));
+
+        var opened = coordinator.Handle(Request(UserId(1), 32017, JsonSerializer.Serialize(new { roomId })));
+
+        Assert.Equal([33017U, 32118U], opened.Take(2).Select(x => x.SubId).ToArray());
+        var matched = opened.Where(x => x.SubId == 32105).ToArray();
+        Assert.Equal([UserId(1), UserId(2)], matched.Select(x => x.TargetUserId).ToArray());
+        Assert.Equal("2000", Property(matched[0].Data, "stageId").GetString());
+        var roles = Property(matched[0].Data, "roleList").EnumerateArray()
+            .ToDictionary(x => x.GetProperty("userId").GetString()!, x => x.GetProperty("role").GetInt32());
+        Assert.Equal(1, roles[UserId(1)]);
+        Assert.Equal(0, roles[UserId(2)]);
+        var binding = Assert.Single(opened, x => x.SubId == 32119);
+        Assert.Equal(UserId(1), binding.TargetUserId);
+        Assert.Equal(coordinator.FindConnectionGroup(UserId(2))!.ConnectionRoomId, Property(binding.Data, "connectionRoomId").GetString());
+        Assert.DoesNotContain(opened, x => x.SubId < 30000);
+        Assert.False(coordinator.IsWaiting(UserId(1)));
+    }
+
+    [Fact]
+    public void SoloPracticeOwnerHostsAndGetsNoConnectionNotice()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = Property(coordinator.Handle(Request(UserId(1), 32000, CreateData(1)))[0].Data, "roomId").GetString()!;
+        coordinator.Handle(Request(UserId(1), 32012, "{\"desiredRole\":1,\"desiredStageId\":\"unselected\"}"));
+
+        var opened = coordinator.Handle(Request(UserId(1), 32017, JsonSerializer.Serialize(new { roomId })));
+
+        Assert.Equal([33017U, 32118U, 32105U], opened.Select(x => x.SubId).ToArray());
+        Assert.Equal("1000", Property(opened[2].Data, "stageId").GetString());
+    }
+
+    [Fact]
+    public void PracticeOwnerLeavingDissolvesTheRoom()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+
+        var left = coordinator.Handle(Request(UserId(1), 32002, JsonSerializer.Serialize(new { roomId })));
+
+        Assert.Equal([(UserId(1), 33002U), (UserId(2), 32127U)], left.Select(x => (x.TargetUserId, x.SubId)).ToArray());
+        Assert.Equal(roomId, Property(left[1].Data, "roomId").GetString());
+        Assert.Equal([33005U], coordinator.Handle(Request(UserId(2), 32005, "{}")).Select(x => x.SubId).ToArray());
+    }
+
+    [Fact]
+    public void PracticeMemberLeavingUpdatesTheOwner()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+
+        var left = coordinator.Handle(Request(UserId(2), 32002, JsonSerializer.Serialize(new { roomId })));
+
+        Assert.Equal([(UserId(2), 33002U), (UserId(1), 32101U)], left.Select(x => (x.TargetUserId, x.SubId)).ToArray());
+        Assert.Equal(1, Property(left[1].Data, "total").GetInt32());
+    }
+
+    [Fact]
+    public void PracticeOwnerKicksAMemberButAMemberCannotKick()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+
+        var refused = coordinator.Handle(Request(UserId(2), 32011, JsonSerializer.Serialize(new { roomId, userId = UserId(1) })));
+        Assert.Equal([33011U], refused.Select(x => x.SubId).ToArray());
+
+        var kicked = coordinator.Handle(Request(UserId(1), 32011, JsonSerializer.Serialize(new { roomId, userId = UserId(2) })));
+
+        Assert.Equal([(UserId(1), 33011U), (UserId(2), 32104U), (UserId(1), 32101U)],
+            kicked.Select(x => (x.TargetUserId, x.SubId)).ToArray());
+        Assert.Equal(roomId, Property(kicked[1].Data, "roomId").GetString());
+        Assert.Equal(1, Property(kicked[2].Data, "total").GetInt32());
+    }
+
+    [Fact]
+    public void TrialMatchRuleReachesTheRoomAndFillsItWithBots()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+
+        var changed = coordinator.Handle(Request(UserId(1), 32026,
+            JsonSerializer.Serialize(new { roomId, rivalBot = 0, normalRule = 1, coolDown = 0 })));
+
+        Assert.Equal(33026U, changed[0].SubId);
+        Assert.Equal([UserId(1), UserId(2)], changed.Where(x => x.SubId == 32126).Select(x => x.TargetUserId).ToArray());
+        Assert.Equal(0, Property(changed.First(x => x.SubId == 32126).Data, "rivalBot").GetInt32());
+        var pages = changed.Where(x => x.SubId == 32101 && x.TargetUserId == UserId(2)).ToArray();
+        Assert.Equal(8, pages.Length);
+        Assert.All(pages, x => Assert.Equal(8, Property(x.Data, "total").GetInt32()));
+        Assert.Equal(2, changed.Count(x => x.SubId == 32120));
+
+        var joined = coordinator.Handle(Request(UserId(3), 32001, JoinData(3, roomId)));
+        Assert.Equal(0, Property(joined[^1].Data, "rivalBot").GetInt32());
+    }
+
+    [Fact]
+    public void PracticeMemberLostBeforeTheBattleEndsTheMatchForTheRest()
+    {
+        var coordinator = CreateCoordinator();
+        var roomId = PracticeRoom(coordinator);
+        coordinator.Handle(Request(UserId(1), 32017, JsonSerializer.Serialize(new { roomId })));
+
+        var notices = coordinator.RemoveSession(UserId(2));
+
+        Assert.Equal([(UserId(1), 32123U), (UserId(1), 32101U)], notices.Select(x => (x.TargetUserId, x.SubId)).ToArray());
+        Assert.Null(coordinator.FindConnectionGroup(UserId(1)));
+    }
+
+    private static string PracticeRoom(MatchmakingCoordinator coordinator)
+    {
+        var roomId = Property(coordinator.Handle(Request(UserId(1), 32000, CreateData(1)))[0].Data, "roomId").GetString()!;
+        coordinator.Handle(Request(UserId(2), 32001, JoinData(2, roomId)));
+        return roomId;
+    }
+
+    private static string JoinData(int index, string roomId) => JsonSerializer.Serialize(new
+    {
+        roomId,
+        roomKey = "",
+        userName = $"Player{index}",
+        userRank = index,
+        userRivalRank = index + 1,
+        sdpData = SdpData(index),
+        isInvited = true
+    });
+
     private static MatchmakingCoordinator CreateCoordinator(Action<BreakerOptions>? configure = null)
     {
         var options = new BreakerOptions

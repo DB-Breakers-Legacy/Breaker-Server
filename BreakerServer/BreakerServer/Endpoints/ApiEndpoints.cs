@@ -555,21 +555,36 @@ public static class ApiEndpoints
         // (string reader sub_1407CFF90; Possible_ the battle id, like battle/start's second field). Request
         // args: [[userId, ...]] (live: just the player). Missing, the 404 ended practice right after the
         // connection room was set up (client error 10074141877067; live 2026-11-10).
+        // Shared practice room battles start here, so someone leaving after this won't end it for the rest.
         api.MapPost("/battle/practice_start", async (
             HttpRequest request,
             ApiResponseService responses,
+            MatchmakingCoordinator coordinator,
+            RequestIdentityResolver identity,
             CancellationToken ct) =>
         {
             var body = ObjectTree.List(await MessagePackHttp.ReadAsync(request, ct), 2);
+            var userId = CoordinatorUserId(identity, body);
             var args = ObjectTree.List(body[1], 1);
             var roster = ObjectTree.List(args[0], 1);
             var leader = ObjectTree.Text(roster[0]);
+            if (coordinator.HasConnectionRoom(userId))
+                coordinator.StartBattle(userId, leader);
             return responses.Respond(new object?[] { 0, $"{leader}_practice_{DateTimeOffset.Now:yyyyMMddHHmmss}" });
         });
 
         // Practice battle result (ServerApiResponsePracticeBattleResult, parser 0x1407DA7B0): [status] only.
-        api.MapPost("/battle/practice_result", (ApiResponseService responses) =>
-            responses.Respond(new object?[] { 0 }));
+        api.MapPost("/battle/practice_result", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            MatchmakingCoordinator coordinator,
+            RequestIdentityResolver identity,
+            CancellationToken ct) =>
+        {
+            if (await TryCoordinatorUserIdAsync(request, identity, ct) is { } userId && coordinator.HasActiveBattle(userId))
+                coordinator.CompleteBattle(userId);
+            return responses.Respond(new object?[] { 0 });
+        });
 
         // ---- Calls the official server answers that we had no route for (official api reference\
         // SERVER_CHECKLIST.md, 2026-11-12). Shapes copied from the official replies in the user's captures. ----
@@ -582,7 +597,12 @@ public static class ApiEndpoints
                      "/user/update_orientation_step",              // args [step] -> [0] (tutorial: [0] at the end)
                      "/report/report",                             // args [int, text] -> [0]
                      "/block/add_block_user",                      // args [[userId]] -> [0]
-                     "/friend/send_friend_request"                 // args [userId] -> [0]
+                     "/friend/send_friend_request",                // args [userId] -> [0]
+                     "/episode/earn_episode_reward",
+                     "/commonpurchase/complete_purchase",
+                     "/commonpurchase/cancel_purchase",
+                     "/bnid_client/erase",
+                     "/game_setting/update_user_setting"
                  })
             api.MapPost(path, (ApiResponseService responses) => responses.Respond(new object?[] { 0 }));
 
@@ -750,6 +770,110 @@ public static class ApiEndpoints
                 new object?[] { 0, 0 }
             });
         });
+
+        void Fixed(string path, object?[] data) =>
+            api.MapPost(path, (ApiResponseService responses) => responses.Respond(data));
+
+        foreach (var (path, part) in new[]
+                 {
+                     ("/emotion/get_list", 2),
+                     ("/stamp/get_list", 3),
+                     ("/intro_demo/get_list", 4),
+                     ("/victorypose/get_list", 5),
+                     ("/vehicleskin/get_list", 6)
+                 })
+            api.MapPost(path, async (
+                HttpRequest request,
+                ApiResponseService responses,
+                RequestIdentityResolver identity,
+                AccountService accounts,
+                CancellationToken ct) =>
+            {
+                var body = await MessagePackHttp.ReadAsync(request, ct);
+                var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+                return responses.Respond(new object?[] { 0, ObjectTree.List(accounts.Items(user), 7)[part] });
+            });
+
+        Fixed("/noncombat_chara_skin/get_list", new object?[] { 0, Array.Empty<object?>() });
+        Fixed("/skill/get_skill_list", new object?[] { 0, Array.Empty<object?>(), Array.Empty<object?>(), Array.Empty<object?>() });
+
+        foreach (var path in new[] { "/friend/accept_friend_request", "/friend/delete_friend", "/friend/update_favorite_status" })
+            Fixed(path, new object?[] { 0, 1, 0, Array.Empty<object?>() });
+        foreach (var path in new[] { "/friend/get_platform_friend", "/block/get_block_list", "/block/delete_block_user" })
+            Fixed(path, new object?[] { 0, 0, Array.Empty<object?>() });
+        Fixed("/friend_code/enter_friend_code", new object?[] { 0, string.Empty, Array.Empty<object?>() });
+
+        api.MapPost("/friend_code/create_friend_code", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            RequestIdentityResolver identity,
+            CancellationToken ct) =>
+        {
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            return responses.Respond(new object?[] { 0, identity.ResolveUserId(body).ToString(), string.Empty, 0 });
+        });
+
+        Fixed("/lootbox/get_transball_list", new object?[] { 0, Array.Empty<object?>() });
+        Fixed("/lootbox/get_transball_probability", new object?[] { 0, string.Empty, Array.Empty<object?>(), Array.Empty<object?>() });
+        Fixed("/lootbox/run_transball", new object?[] { 0, 0, Array.Empty<object?>(), 0, 0 });
+        Fixed("/lootbox/user_ticket_list", new object?[] { 0, Array.Empty<object?>() });
+        Fixed("/serial_code/get_serial_code_item", new object?[] { 0, Array.Empty<object?>() });
+
+        api.MapPost("/season/get_dragon_pass_info", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            RequestIdentityResolver identity,
+            AccountService accounts,
+            CancellationToken ct) =>
+        {
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+            var pass = ObjectTree.List(ObjectTree.List(accounts.Status(user), 5)[4], 6);
+            return responses.Respond(new object?[] { 0, pass[3], pass[4], pass[5], 0, Array.Empty<object?>(), 0 });
+        });
+
+        api.MapPost("/season/earn_dragon_pass_reward", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            RequestIdentityResolver identity,
+            AccountService accounts,
+            CancellationToken ct) =>
+        {
+            var bodyObj = await MessagePackHttp.ReadAsync(request, ct);
+            var body = ObjectTree.List(bodyObj, 2);
+            var tier = ObjectTree.Int32(ObjectTree.List(body[1], 2)[1]);
+            var user = await accounts.GetAsync(identity.ResolveUserId(bodyObj), ct);
+            var entry = ObjectTree.List(ObjectTree.List(ObjectTree.List(accounts.Status(user), 5)[4], 6)[5])
+                .Select(v => ObjectTree.List(v, 5))
+                .FirstOrDefault(x => ObjectTree.Int32(x[0]) == tier)
+                ?? throw new InvalidDataException("The requested pass tier does not exist.");
+
+            var mine = accounts.OwnStatus(user);
+            var claimed = ObjectTree.List(ObjectTree.List(mine[4], 6)[5]);
+            claimed.RemoveAll(v => ObjectTree.Int32(ObjectTree.List(v)[0]) == tier);
+            claimed.Add(new object?[] { tier, 1 });
+            await accounts.SaveStatusAsync(user, mine, ct);
+
+            return responses.Respond(new object?[] { 0, new object?[] { new object?[] { tier, entry[4] } } });
+        });
+
+        Fixed("/season/tier_up_using_tp", new object?[] { 0, 0, 0, 0, 0 });
+        Fixed("/event_tier/get_event_tier_info", new object?[]
+        {
+            0, string.Empty, string.Empty, string.Empty, string.Empty, 0, 0,
+            string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, Array.Empty<object?>()
+        });
+        Fixed("/event_tier/earn_tier_reward", new object?[] { 0, Array.Empty<object?>() });
+
+        foreach (var path in new[] { "/commonpurchase/start_purchase", "/bnid_client/check_status", "/bnid_client/entry" })
+            Fixed(path, new object?[] { 0, string.Empty });
+
+        Fixed("/leaderboard/get_leaderboard", new object?[]
+        {
+            0, string.Empty, 0, Array.Empty<object?>(), 0, 0, 0, string.Empty,
+            new object?[] { 0, 0, string.Empty, string.Empty, string.Empty, string.Empty, 0, 0, 0, string.Empty, 0, 0 }
+        });
+        Fixed("/leaderboard/get_leaderboard_group_list", new object?[] { 0, Array.Empty<object?>() });
     }
 
     // The battleId, first argument of battle/result and battle/get_battle_member_result_list; "" when absent.

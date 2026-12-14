@@ -203,6 +203,40 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     [InlineData("transball/get_list", 2)]
     [InlineData("battle/orientation_start", 2)]
     [InlineData("battle/orientation_result", 4)]
+    [InlineData("episode/earn_episode_reward", 1)]
+    [InlineData("commonpurchase/complete_purchase", 1)]
+    [InlineData("commonpurchase/cancel_purchase", 1)]
+    [InlineData("bnid_client/erase", 1)]
+    [InlineData("game_setting/update_user_setting", 1)]
+    [InlineData("emotion/get_list", 2)]
+    [InlineData("stamp/get_list", 2)]
+    [InlineData("intro_demo/get_list", 2)]
+    [InlineData("victorypose/get_list", 2)]
+    [InlineData("vehicleskin/get_list", 2)]
+    [InlineData("noncombat_chara_skin/get_list", 2)]
+    [InlineData("skill/get_skill_list", 4)]
+    [InlineData("friend/accept_friend_request", 4)]
+    [InlineData("friend/delete_friend", 4)]
+    [InlineData("friend/update_favorite_status", 4)]
+    [InlineData("friend/get_platform_friend", 3)]
+    [InlineData("block/get_block_list", 3)]
+    [InlineData("block/delete_block_user", 3)]
+    [InlineData("friend_code/create_friend_code", 4)]
+    [InlineData("friend_code/enter_friend_code", 3)]
+    [InlineData("lootbox/get_transball_list", 2)]
+    [InlineData("lootbox/get_transball_probability", 4)]
+    [InlineData("lootbox/run_transball", 5)]
+    [InlineData("lootbox/user_ticket_list", 2)]
+    [InlineData("serial_code/get_serial_code_item", 2)]
+    [InlineData("season/get_dragon_pass_info", 7)]
+    [InlineData("season/tier_up_using_tp", 5)]
+    [InlineData("event_tier/get_event_tier_info", 13)]
+    [InlineData("event_tier/earn_tier_reward", 2)]
+    [InlineData("commonpurchase/start_purchase", 2)]
+    [InlineData("bnid_client/check_status", 2)]
+    [InlineData("bnid_client/entry", 2)]
+    [InlineData("leaderboard/get_leaderboard", 9)]
+    [InlineData("leaderboard/get_leaderboard_group_list", 2)]
     public async Task OfficialChecklistRoutesAnswerWithOfficialLayout(string path, int values)
     {
         const long player = 76561198000000004;
@@ -212,6 +246,40 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         var reply = ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1]);
         Assert.Equal(values, reply.Count);
         Assert.Equal(0, ObjectTree.Int32(reply[0]));
+    }
+
+    [Fact]
+    public async Task ItemListRoutesReturnTheMatchingItemPart()
+    {
+        const long player = 76561198000000006;
+        var token = await Authenticate(player, player);
+        using var items = await Post("/dbtb-prd/025348/api/character/get_item", AuthenticatedBody(token));
+        var parts = ObjectTree.List(ObjectTree.List(await ReadResponse(items))[1], 7);
+
+        foreach (var (path, part) in new[] { ("emotion/get_list", 2), ("stamp/get_list", 3), ("vehicleskin/get_list", 6) })
+        {
+            using var response = await Post("/dbtb-prd/025348/api/" + path, AuthenticatedBody(token));
+            var reply = ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1], 2);
+            Assert.Equal(ObjectTree.ToJson(parts[part]), ObjectTree.ToJson(reply[1]));
+        }
+    }
+
+    [Fact]
+    public async Task ClaimedDragonPassRewardShowsInPassInfo()
+    {
+        const long player = 76561198000000007;
+        var token = await Authenticate(player, player);
+        using var claim = await Post(
+            "/dbtb-prd/025348/api/season/earn_dragon_pass_reward",
+            new object?[] { new Dictionary<string, object?> { ["userId"] = token }, new object?[] { 1, 1 } });
+        var reward = ObjectTree.List(ObjectTree.List(ObjectTree.List(ObjectTree.List(await ReadResponse(claim))[1], 2)[1]).Single(), 2);
+        Assert.Equal(1, ObjectTree.Int32(reward[0]));
+        Assert.NotEmpty(ObjectTree.List(reward[1]));
+
+        using var info = await Post("/dbtb-prd/025348/api/season/get_dragon_pass_info", AuthenticatedBody(token));
+        var tiers = ObjectTree.List(ObjectTree.List(ObjectTree.List(await ReadResponse(info))[1], 7)[3]);
+        var first = ObjectTree.List(tiers.Single(t => ObjectTree.Int32(ObjectTree.List(t)[0]) == 1));
+        Assert.Equal(1, ObjectTree.Int32(first[1]));
     }
 
     [Fact]

@@ -235,6 +235,28 @@ public sealed class CasualMatchmakingHarnessTests
     /// <summary>Two real players (MatchSize 2) reach match found with each other in the role list (10 = Raider,
     /// 11 = Survivor), the same battle room and the same connection room, each on its own header.</summary>
     [Fact]
+    public async Task PlayersMode_TwoClients_SharePracticeRoom()
+    {
+        await using var server = await HarnessServer.StartAsync("players");
+        using var owner = await server.ConnectAsync("owner", 1);
+        using var friend = await server.ConnectAsync("friend", 2);
+
+        await owner.SendAsync(32000, CasualFlow.CreateBody(owner));
+        var roomId = (string?)(await owner.ExpectAsync(33000, "practice room create")).Data["roomId"];
+        await friend.SendAsync(32001, new JsonObject { ["roomId"] = roomId, ["userName"] = "friend" });
+        Assert.Equal(roomId, (string?)(await friend.ExpectAsync(33001, "practice room join")).Data["roomId"]);
+        Assert.Equal(2, (int?)(await owner.ExpectAsync(32101, "owner sees the friend")).Data["total"]);
+
+        await owner.SendAsync(32017, new JsonObject { ["roomId"] = roomId });
+        await owner.ExpectAsync(33017, "open");
+        await owner.ExpectAsync(32118, "open notice");
+        var found = await friend.ExpectAsync(32105, "match found", TimeSpan.FromSeconds(5));
+        Assert.Equal(2, found.Data["roleList"]!.AsArray().Count);
+        var binding = await friend.ExpectAsync(32119, "connection room handout", TimeSpan.FromSeconds(5));
+        Assert.Equal(server.Options.UdpSessionPort, (int?)binding.Data["serverPort"]);
+    }
+
+    [Fact]
     public async Task PlayersMode_TwoClients_ReachTheSameMatch()
     {
         await using var server = await HarnessServer.StartAsync("players", o => o.MatchSize = 2);

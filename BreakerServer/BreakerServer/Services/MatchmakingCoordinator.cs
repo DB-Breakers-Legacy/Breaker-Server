@@ -34,10 +34,14 @@ public sealed class MatchmakingCoordinator(
     // itself gives up after 180 s, with an error (1606).
     private static readonly TimeSpan ConnectDeadline = TimeSpan.FromSeconds(30);
 
+    private sealed record PracticeRule(int RivalBot, int NormalRule, int CoolDown);
+
     private sealed class Player(string userId, ushort platform)
     {
         public string UserId { get; } = userId;
         public ushort Platform { get; } = platform;
+        public uint Offset { get; init; }
+        public PracticeRule Rule { get; set; } = new(1, 1, 1);
         public string RoomId { get; set; } = NewId(16);
         public string RoomOwnerId { get; set; } = userId;
         public List<Player> RoomMembers { get; set; } = [];
@@ -101,28 +105,34 @@ public sealed class MatchmakingCoordinator(
     {
         lock (_sync)
         {
-            var inFamily = request.SubId is >= 12000 and <= 12099;
+            var offset = OffsetOf(request);
+            var id = request.SubId - offset;
+            var inFamily = id is >= 12000 and <= 12099;
             // Every casual request is answered: a user with no room gets a plain status 0 (never an exception).
-            if (inFamily && request.SubId is not (12000 or 12001) && !_players.ContainsKey(request.UserId))
+            if (inFamily && id is not (12000 or 12001) && !_players.ContainsKey(request.UserId))
             {
                 logger?.LogWarning("Casual request {SubId} from user {UserId} with no room: answered status 0",
                     request.SubId, SensitiveLog.Id(request.UserId));
                 return [StatusReply(request)];
             }
 
-            return request.SubId switch
+            return (id, offset) switch
             {
-                12000 => Create(request),
-                12001 => Join(request),
-                12002 => Leave(request),
-                12026 => CancelMatching(request),
-                12004 => RoomMemberDataGet(request),
-                12005 => UpdateMember(request),
-                12006 => RoomDataGet(request),
-                12008 => RoomOwnerGet(request),
-                12011 => Kickout(request),
-                12012 => UpdatePreferences(request),
-                12017 => Complete(request),
+                (12000, _) => Create(request),
+                (12001, _) => Join(request),
+                (12002, 0) => Leave(request),
+                (12002, _) => LeavePractice(request),
+                (12026, 0) => CancelMatching(request),
+                (12026, _) => ChangeRule(request),
+                (12004, _) => RoomMemberDataGet(request),
+                (12005, _) => UpdateMember(request),
+                (12006, _) => RoomDataGet(request),
+                (12008, _) => RoomOwnerGet(request),
+                (12011, 0) => Kickout(request),
+                (12011, _) => KickoutPractice(request),
+                (12012, _) => UpdatePreferences(request),
+                (12017, 0) => Complete(request),
+                (12017, _) => Open(request),
                 _ when inFamily => Unhandled(request),
                 _ => throw new InvalidDataException($"Unsupported matchmaking sub-ID {request.SubId}.")
             };
@@ -136,7 +146,7 @@ public sealed class MatchmakingCoordinator(
         if (userId is null)
             return false;
         lock (_sync)
-            return _players.TryGetValue(userId, out var player) && player.Group is null;
+            return _players.TryGetValue(userId, out var player) && player.Group is null && player.Offset == 0;
     }
 
     /// <summary>True while the user is still in that match group. The service skips delayed match messages of a
@@ -281,7 +291,10 @@ public sealed class MatchmakingCoordinator(
             var inBattle = _activeBattles.Remove(userId);
             if (!inBattle && _players.TryGetValue(userId, out var leaver) && leaver.Group is { } group)
                 output.AddRange(Dissolve(group, leaver));
-            RemovePlayer(userId);
+            if (!inBattle && _players.TryGetValue(userId, out var player) && player.Offset != 0)
+                output.AddRange(LeavePracticeRoom(player));
+            else
+                RemovePlayer(userId);
             return output;
         }
     }
@@ -307,10 +320,11 @@ public sealed class MatchmakingCoordinator(
         {
             group.Members.Remove(member);
             member.Group = null;
-            var leaver = leavers.FirstOrDefault(x => x.RoomMembers.Contains(member));
+            var leaver = member.Offset == 0 ? leavers.FirstOrDefault(x => x.RoomMembers.Contains(member)) : null;
             if (leaver is null)
             {
-                output.Add(Push(member, 12123, new { roomId = member.RoomId }));
+                if (!leavers.Contains(member))
+                    output.Add(Push(member, 12123, new { roomId = member.RoomId }));
                 continue;
             }
             member.Completed = false;
@@ -334,7 +348,9 @@ public sealed class MatchmakingCoordinator(
             logger?.LogWarning("Casual match {BattleRoomId}: {Missing} of {Humans} players did not connect in time; the others search on",
                 group.BattleRoomId, missing.Length, group.Members.Count);
             output.AddRange(Dissolve(group, missing));
-            output.AddRange(missing.Select(x => CancelNotice(x, group.BattleRoomId, x)));
+            output.AddRange(missing.Select(x => x.Offset == 0
+                ? CancelNotice(x, group.BattleRoomId, x)
+                : Push(x, 12123, new { roomId = x.RoomId })));
         }
         return output;
     }
@@ -411,7 +427,7 @@ public sealed class MatchmakingCoordinator(
 
     private IReadOnlyList<OutgoingCsms> Create(CsmsPacket request)
     {
-        var player = new Player(request.UserId, request.Platform);
+        var player = new Player(request.UserId, request.Platform) { Offset = OffsetOf(request) };
         int gameRule;
         using (var data = JsonDocument.Parse(request.Data))
         {
@@ -440,9 +456,9 @@ public sealed class MatchmakingCoordinator(
             roomId = player.RoomId,
             roomKey = "0000",
             roomData = new { gameRule },
-            rivalBot = 1,
-            normalRule = 1,
-            coolDown = 1
+            rivalBot = player.Rule.RivalBot,
+            normalRule = player.Rule.NormalRule,
+            coolDown = player.Rule.CoolDown
         });
 
     // 12001: join someone's party room, or come back to your own. After a match the game rejoins its old room by
@@ -457,6 +473,7 @@ public sealed class MatchmakingCoordinator(
             throw new InvalidDataException("A room join needs a roomId.");
         var player = new Player(request.UserId, request.Platform)
         {
+            Offset = OffsetOf(request),
             RoomId = roomId,
             SdpData = StringProperty(data.RootElement, "sdpData")
         };
@@ -464,10 +481,11 @@ public sealed class MatchmakingCoordinator(
 
         // Only after the body parsed, as in Create.
         var notices = DropForRejoin(request.UserId);
-        if (_players.Values.FirstOrDefault(x => x.RoomId == roomId) is { } roommate)
+        if (_players.Values.FirstOrDefault(x => x.RoomId == roomId && x.Offset == player.Offset) is { } roommate)
         {
             player.RoomOwnerId = roommate.RoomOwnerId;
             player.RoomMembers = roommate.RoomMembers;
+            player.Rule = roommate.Rule;
         }
         player.RoomMembers.Add(player);
         _players.Add(player.UserId, player);
@@ -495,8 +513,11 @@ public sealed class MatchmakingCoordinator(
         }
 
         var output = new List<OutgoingCsms> { Response(player, 13005, new { status = 0 }) };
-        output.AddRange(RoomPages(player, player));
-        output.Add(Push(player, 12120, new { roomId = player.RoomId }));
+        foreach (var target in Audience(player))
+        {
+            output.AddRange(RoomPages(target, player));
+            output.Add(Push(target, 12120, new { roomId = player.RoomId }));
+        }
         return output;
     }
 
@@ -512,7 +533,8 @@ public sealed class MatchmakingCoordinator(
         player.UserData["desiredStageId"] = player.DesiredStageId;
 
         var output = new List<OutgoingCsms> { Response(player, 13012, new { status = 0 }) };
-        output.AddRange(RoomPages(player, player));
+        foreach (var target in Audience(player))
+            output.AddRange(RoomPages(target, player));
         return output;
     }
 
@@ -578,8 +600,8 @@ public sealed class MatchmakingCoordinator(
         }
     }
 
-    // Bots-mode member layout (TrialBots(casual: true)): user id BOT{i:D29}, casual role 11 (Survivor).
-    private static JsonObject BotMember(int index)
+    // Bots-mode member layout (TrialBots(casual: true)): user id BOT{i:D29}, casual role 11 (Survivor), practice uses 0 / 1.
+    private static JsonObject BotMember(int index, int role = 11)
     {
         var userId = $"BOT{index:D29}";
         var name = $"BOT {index}";
@@ -590,7 +612,7 @@ public sealed class MatchmakingCoordinator(
             ["p2p_uid"] = userId,
             ["platform"] = 3,
             ["pf_uid"] = "0",
-            ["patroller_name"] = "SURVIVOR",
+            ["patroller_name"] = role % 10 == 0 ? "RAIDER" : "SURVIVOR",
             ["account_name"] = name,
             ["able_rematch"] = true,
             ["prac_update"] = false,
@@ -603,7 +625,7 @@ public sealed class MatchmakingCoordinator(
                 ["userName"] = name,
                 ["userRank"] = 1,
                 ["userRivalRank"] = 1,
-                ["desiredRole"] = 11,
+                ["desiredRole"] = role,
                 ["desiredStageId"] = "unselected",
                 ["platform"] = 3,
             },
@@ -680,10 +702,167 @@ public sealed class MatchmakingCoordinator(
         return [Response(Refresh(request), 13011, new { status = 0 })];
     }
 
+    // 32002, leaving the practice room. If a match was being set up it gets called off for the rest (32123).
+    private IReadOnlyList<OutgoingCsms> LeavePractice(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms> { Response(player, 13002, new { status = 0 }) };
+        if (!_activeBattles.ContainsKey(player.UserId) && player.Group is { } group)
+            output.AddRange(Dissolve(group, player));
+        output.AddRange(LeavePracticeRoom(player));
+        return output;
+    }
+
+    // The room belongs to the owner, so if the owner leaves everyone else gets 32127 and is out too (not mid battle
+    // though). Anyone else leaving just updates the member list.
+    private List<OutgoingCsms> LeavePracticeRoom(Player player)
+    {
+        var output = new List<OutgoingCsms>();
+        var owner = player.UserId == player.RoomOwnerId;
+        var remaining = player.RoomMembers.Where(x => x != player).ToArray();
+        RemovePlayer(player.UserId);
+        foreach (var member in remaining.Where(x => !_activeBattles.ContainsKey(x.UserId)))
+        {
+            if (!owner)
+            {
+                output.AddRange(RoomPages(member, member));
+                continue;
+            }
+            output.Add(Push(member, 12127, new { roomId = member.RoomId }));
+            RemovePlayer(member.UserId);
+        }
+        return output;
+    }
+
+    // 32026, owner only. Rule goes to everyone as 32126. Trial Match (rivalBot 0) fills the list with bots up to 8 since
+    // the menu wants 8 before start, then 32120 so the owner can open.
+    private IReadOnlyList<OutgoingCsms> ChangeRule(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        using var data = JsonDocument.Parse(request.Data);
+        var rule = new PracticeRule(IntProperty(data.RootElement, "rivalBot"), IntProperty(data.RootElement, "normalRule"),
+            IntProperty(data.RootElement, "coolDown"));
+        foreach (var member in player.RoomMembers)
+            member.Rule = rule;
+
+        var output = new List<OutgoingCsms> { Response(player, 13026, new { status = 0 }) };
+        foreach (var target in player.RoomMembers)
+        {
+            output.Add(Push(target, 12126, new
+            {
+                roomId = player.RoomId,
+                rivalBot = rule.RivalBot,
+                normalRule = rule.NormalRule,
+                coolDown = rule.CoolDown
+            }));
+            output.AddRange(RoomPages(target, player));
+            output.Add(Push(target, 12120, new { roomId = player.RoomId }));
+        }
+        return output;
+    }
+
+    // 32011 {roomId, userId}, owner only and they can't kick themselves. Kicked player gets 32104 and is out, everyone
+    // else gets the new list.
+    private IReadOnlyList<OutgoingCsms> KickoutPractice(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms> { Response(player, 13011, new { status = 0 }) };
+        using var data = JsonDocument.Parse(request.Data);
+        var userId = StringProperty(data.RootElement, "userId");
+        var target = player.RoomMembers.FirstOrDefault(x => x.UserId == userId);
+        if (player.UserId != player.RoomOwnerId || target is null || target == player)
+        {
+            logger?.LogInformation("Practice players: kickout from {UserId} ignored", SensitiveLog.Id(request.UserId));
+            return output;
+        }
+
+        if (target.Group is { } group && !_activeBattles.ContainsKey(target.UserId))
+            output.AddRange(Dissolve(group, target));
+        output.Add(Push(target, 12104, new { roomId = target.RoomId }));
+        RemovePlayer(target.UserId);
+        foreach (var member in player.RoomMembers)
+            output.AddRange(RoomPages(member, member));
+        return output;
+    }
+
+    // 32017 from the owner, no queue here, the room is the match. Raider hosts the connection room, or the owner if
+    // nobody picked Raider (FUN_14081b8f0). Host makes it on its own, everyone else waits for 32119 then joins.
+    // Only one Raider allowed.
+    private IReadOnlyList<OutgoingCsms> Open(CsmsPacket request)
+    {
+        var player = Refresh(request);
+        var output = new List<OutgoingCsms>
+        {
+            Response(player, 13017, new { status = 0, battleRoomId = player.BattleRoomId }),
+            Push(player, 12118, new { roomId = player.RoomId })
+        };
+        if (player.Group is not null)
+            return output;
+
+        var group = new MatchGroup(player.BattleRoomId, DateTimeOffset.UtcNow);
+        foreach (var member in player.RoomMembers)
+        {
+            member.Group = group;
+            member.Connected = false;
+        }
+        group.Members.AddRange(player.RoomMembers);
+
+        var owner = group.Members.First(x => x.UserId == player.RoomOwnerId);
+        var raider = group.Members.FirstOrDefault(x => x.DesiredRole % 10 == 0);
+        var host = raider ?? owner;
+        var stage = owner.DesiredStageId is "unselected" or "" ? "1000" : owner.DesiredStageId;
+        var roles = group.Members.Select(x => new
+        {
+            userId = x.UserId,
+            role = x == raider || x.DesiredRole % 10 != 0 ? x.DesiredRole : x.DesiredRole + 1
+        }).ToArray();
+        logger?.LogInformation("Practice match {BattleRoomId}: host {HostUserId}, humans {Humans}",
+            group.BattleRoomId, SensitiveLog.Id(host.UserId), group.Members.Count);
+
+        var matched = new List<OutgoingCsms>();
+        for (var i = 0; i < group.Members.Count; i++)
+            matched.Add(Push(group.Members[i], 12105, new
+            {
+                roleList = roles,
+                battleRoomId = group.BattleRoomId,
+                stageId = stage,
+                rivalPriorityPoint = 0,
+                patrollerPriorityPoint = 0
+            }) with { Delay = i == 0 ? TimeSpan.FromSeconds(1.5) : default });
+
+        var guests = group.Members.Where(x => x != host).ToArray();
+        for (var i = 0; i < guests.Length; i++)
+            matched.Add(Push(guests[i], 12119, new
+            {
+                connectionRoomId = group.ConnectionRoomId,
+                serverIp = _host,
+                serverPort = _port
+            }) with { Delay = i == 0 ? TimeSpan.FromSeconds(1) : default });
+
+        output.AddRange(matched.Select(x => x with { GroupId = group.Id }));
+        return output;
+    }
+
     private IReadOnlyList<OutgoingCsms> Unhandled(CsmsPacket request)
     {
         logger?.LogWarning("Casual players: unhandled request {SubId}", request.SubId);
-        return [Response(Refresh(request), request.SubId + 1000, new { status = 0 })];
+        return [Response(Refresh(request), request.SubId - OffsetOf(request) + 1000, new { status = 0 })];
+    }
+
+    private static uint OffsetOf(CsmsPacket request) => request.SubId >= 30000 ? 20000u : 0;
+
+    // Practice rooms send changes to everyone (owner needs them to start), casual only to the player.
+    private static IReadOnlyList<Player> Audience(Player player) =>
+        player.Offset == 0 ? [player] : player.RoomMembers.ToArray();
+
+    // Trial Match (rivalBot 0) gets bots up to 8, one is the Raider unless a human already is.
+    private static IEnumerable<JsonObject> TrialBots(Player source)
+    {
+        if (source.Offset == 0 || source.Rule.RivalBot != 0)
+            return [];
+        var humanRaider = source.RoomMembers.Any(x => x.DesiredRole % 10 == 0);
+        return Enumerable.Range(1, Math.Max(0, 8 - source.RoomMembers.Count))
+            .Select(i => BotMember(i, i == 1 && !humanRaider ? 0 : 1));
     }
 
     private Player Refresh(CsmsPacket request)
@@ -700,7 +879,7 @@ public sealed class MatchmakingCoordinator(
     // messages, serial = this message (1-based). One 8-member message dropped the live client (330000104).
     private static List<OutgoingCsms> RoomPages(Player target, Player source) =>
         Pages(target, 12101, new JsonObject { ["roomId"] = source.RoomId }, source.RoomOwnerId,
-            source.RoomMembers.Select(Member).ToArray());
+            [.. source.RoomMembers.Select(Member), .. TrialBots(source)]);
 
     private static List<OutgoingCsms> Pages(
         Player target, uint subId, JsonObject key, string ownerUserId, IReadOnlyList<JsonObject> members)
@@ -714,7 +893,7 @@ public sealed class MatchmakingCoordinator(
             body["roomMemberList"] = new JsonArray(snapshot[page].DeepClone());
             body["total"] = snapshot.Length;
             body["serial"] = page + 1;
-            output.Add(new OutgoingCsms(target.UserId, target.Platform, subId, body.ToJsonString(), Push: true));
+            output.Add(new OutgoingCsms(target.UserId, target.Platform, subId + target.Offset, body.ToJsonString(), Push: true));
         }
         return output;
     }
@@ -737,10 +916,10 @@ public sealed class MatchmakingCoordinator(
     };
 
     private static OutgoingCsms Response(Player player, uint subId, object data) =>
-        new(player.UserId, player.Platform, subId, JsonSerializer.Serialize(data), Push: false);
+        new(player.UserId, player.Platform, subId + player.Offset, JsonSerializer.Serialize(data), Push: false);
 
     private static OutgoingCsms Push(Player player, uint subId, object data) =>
-        new(player.UserId, player.Platform, subId, JsonSerializer.Serialize(data), Push: true);
+        new(player.UserId, player.Platform, subId + player.Offset, JsonSerializer.Serialize(data), Push: true);
 
     private Player RequiredPlayer(string userId) =>
         _players.TryGetValue(userId, out var player)

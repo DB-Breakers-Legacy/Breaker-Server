@@ -361,6 +361,32 @@ public sealed class ConnectionRoomCoordinatorTests
         Assert.Contains("unknown room id", error.Message);
     }
 
+    [Fact]
+    public void PracticeRoomMembersShareA42000ConnectionRoom()
+    {
+        var matchmaking = CreateMatchmaking();
+        var created = matchmaking.Handle(new CsmsPacket(UserId(1), 3, 32000, "025348", "{\"gameRule\":0}", false));
+        var roomId = JsonDocument.Parse(created[0].Data).RootElement.GetProperty("roomId").GetString()!;
+        matchmaking.Handle(new CsmsPacket(UserId(2), 3, 32001, "025348", JsonSerializer.Serialize(new { roomId }), false));
+        matchmaking.Handle(new CsmsPacket(UserId(1), 3, 32017, "025348", JsonSerializer.Serialize(new { roomId }), false));
+        var group = matchmaking.FindConnectionGroup(UserId(1))!;
+        var rooms = new ConnectionRoomCoordinator(matchmaking);
+
+        var host = rooms.Handle(new CsmsPacket(UserId(1), 3, 42000, "025348", JsonSerializer.Serialize(new { connectionRoomId = roomId }), false));
+        Assert.Equal([(UserId(1), 43000U)], Pairs(host));
+        Assert.Equal($"{group.BattleRoomId}-conn", Json(host[0], "diarkisRoomId"));
+
+        var guest = rooms.Handle(new CsmsPacket(UserId(2), 3, 42001, "025348",
+            JsonSerializer.Serialize(new { connectionRoomId = group.ConnectionRoomId }), false));
+        Assert.Equal([(UserId(2), 43001U), (UserId(1), 42100U)], Pairs(guest));
+
+        var sdp = rooms.Handle(new CsmsPacket(UserId(1), 3, 42004, "025348",
+            JsonSerializer.Serialize(new { connectionRoomId = group.ConnectionRoomId, sdpData = "{\"p2p_uid\":\"1\"}" }), false));
+        Assert.Equal([(UserId(1), 43004U), (UserId(2), 42104U), (UserId(2), 42100U)], Pairs(sdp));
+
+        Assert.Equal([(UserId(2), 43003U)], Pairs(rooms.Handle(new CsmsPacket(UserId(2), 3, 42003, "025348", "{}", false))));
+    }
+
     // Two humans with 32-character tokens: A attaches with 22000 (host), B with 22001.
     private static (ConnectionRoomCoordinator Rooms, string A, string B) TwoMemberRoom()
     {
