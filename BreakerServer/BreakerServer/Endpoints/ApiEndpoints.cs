@@ -143,11 +143,15 @@ public static class ApiEndpoints
         api.MapPost("/user/create_user_info", async (
             HttpRequest request,
             ApiResponseService responses,
+            RequestIdentityResolver identity,
+            AccountService accounts,
             CancellationToken ct) =>
         {
-            var body = ObjectTree.List(await MessagePackHttp.ReadAsync(request, ct), 2);
-            var args = ObjectTree.List(body[1], 1);
-            return responses.Respond(new object?[] { 0, ObjectTree.Text(args[0]), 0 });
+            var raw = await MessagePackHttp.ReadAsync(request, ct);
+            var body = ObjectTree.List(raw, 2);
+            var name = ObjectTree.Text(ObjectTree.List(body[1], 1)[0]);
+            await accounts.SaveNameAsync(await accounts.GetAsync(identity.ResolveUserId(raw), ct), name, ct);
+            return responses.Respond(new object?[] { 0, name, 0 });
         });
 
         api.MapPost("/adjustment_data_manage/read", (
@@ -589,39 +593,106 @@ public static class ApiEndpoints
         // ---- Calls the official server answers that we had no route for (official api reference\
         // SERVER_CHECKLIST.md, 2026-11-12). Shapes copied from the official replies in the user's captures. ----
 
-        // Plain acknowledgements: the official reply is [0]. Free community server: reports, blocks and friend
-        // requests are accepted but not stored yet (no other players' data is kept).
+        // Plain acknowledgements: the official reply is [0]. Free community server: reports are accepted but not
+        // stored.
         foreach (var path in new[]
                  {
                      "/regularly_run/regularly_maintenance_check", // args [] -> [0]
                      "/user/update_orientation_step",              // args [step] -> [0] (tutorial: [0] at the end)
                      "/report/report",                             // args [int, text] -> [0]
-                     "/block/add_block_user",                      // args [[userId]] -> [0]
-                     "/friend/send_friend_request",                // args [userId] -> [0]
                      "/episode/earn_episode_reward",
                      "/commonpurchase/complete_purchase",
                      "/commonpurchase/cancel_purchase",
-                     "/bnid_client/erase",
-                     "/game_setting/update_user_setting"
+                     "/bnid_client/erase"
                  })
             api.MapPost(path, (ApiResponseService responses) => responses.Respond(new object?[] { 0 }));
 
-        // Friend list: args [page, perPage, type] (official [1, 100, 0]); reply [0, page, total, entries]. Empty
-        // until we have our own friends feature (official empty reply: [0, 1, 0, []]).
-        api.MapPost("/friend/get_friend_list", async (HttpRequest request, ApiResponseService responses, CancellationToken ct) =>
-        {
-            var page = 1;
-            try
+        void Social(string path, int argCount, Func<FriendService, long, List<object?>, CancellationToken, Task<object?[]>> handle) =>
+            api.MapPost(path, async (
+                HttpRequest request,
+                ApiResponseService responses,
+                RequestIdentityResolver identity,
+                FriendService friends,
+                CancellationToken ct) =>
             {
-                var body = ObjectTree.List(await MessagePackHttp.ReadAsync(request, ct), 2);
-                page = ObjectTree.Int32(ObjectTree.List(body[1], 1)[0]);
-            }
-            catch (Exception)
-            {
-                // Unreadable request: answer page 1.
-            }
+                var body = await MessagePackHttp.ReadAsync(request, ct);
+                var args = ObjectTree.List(ObjectTree.List(body, 2)[1], argCount);
+                return responses.Respond(await handle(friends, identity.ResolveUserId(body), args, ct));
+            });
 
-            return responses.Respond(new object?[] { 0, page, 0, Array.Empty<object?>() });
+        Social("/friend/get_friend_list", 3, (friends, me, args, ct) =>
+            friends.ListAsync(me, ObjectTree.Int32(args[0]), ObjectTree.Int32(args[1]), ObjectTree.Int32(args[2]), ct));
+
+        Social("/friend/send_friend_request", 1, async (friends, me, args, ct) =>
+        {
+            await friends.SendRequestAsync(me, ObjectTree.Int64(args[0]), ct);
+            return [0];
+        });
+
+        Social("/friend/accept_friend_request", 4, async (friends, me, args, ct) =>
+        {
+            await friends.AcceptAsync(me, ObjectTree.Int64(args[0]), ct);
+            return await friends.ListAsync(me, ObjectTree.Int32(args[1]), ObjectTree.Int32(args[2]), ObjectTree.Int32(args[3]), ct);
+        });
+
+        Social("/friend/delete_friend", 4, async (friends, me, args, ct) =>
+        {
+            var type = ObjectTree.Int32(args[1]);
+            await friends.DeleteAsync(me, ObjectTree.Int64(args[0]), type, ct);
+            return await friends.ListAsync(me, type, ObjectTree.Int32(args[2]), ObjectTree.Int32(args[3]), ct);
+        });
+
+        Social("/friend/update_favorite_status", 4, async (friends, me, args, ct) =>
+        {
+            var changes = ObjectTree.List(args[0]).Select(x => ObjectTree.List(x, 2))
+                .Select(x => (ObjectTree.Int64(x[0]), ObjectTree.Int32(x[1]) != 0));
+            await friends.SetFavoritesAsync(me, changes, ct);
+            return await friends.ListAsync(me, ObjectTree.Int32(args[1]), ObjectTree.Int32(args[2]), ObjectTree.Int32(args[3]), ct);
+        });
+
+        Social("/block/add_block_user", 1, async (friends, me, args, ct) =>
+        {
+            await friends.BlockAsync(me, ObjectTree.List(args[0]).Select(ObjectTree.Int64), ct);
+            return [0];
+        });
+
+        Social("/block/get_block_list", 2, (friends, me, args, ct) =>
+            friends.BlockListAsync(me, ObjectTree.Int32(args[0]), ObjectTree.Int32(args[1]), ct));
+
+        Social("/block/delete_block_user", 3, async (friends, me, args, ct) =>
+        {
+            await friends.UnblockAsync(me, ObjectTree.Int64(args[0]), ct);
+            return await friends.BlockListAsync(me, ObjectTree.Int32(args[1]), ObjectTree.Int32(args[2]), ct);
+        });
+
+        Social("/friend_code/create_friend_code", 0, (friends, me, _, ct) => friends.CodeAsync(me, ct));
+
+        api.MapPost("/friend_code/enter_friend_code", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            RequestIdentityResolver identity,
+            AccountService accounts,
+            FriendService friends,
+            CancellationToken ct) =>
+        {
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+            var code = ObjectTree.Text(ObjectTree.List(ObjectTree.List(body, 2)[1], 1)[0]);
+            return responses.Respond(await friends.EnterCodeAsync(user, code, ct));
+        });
+
+        api.MapPost("/game_setting/update_user_setting", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            RequestIdentityResolver identity,
+            AccountService accounts,
+            CancellationToken ct) =>
+        {
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+            var args = ObjectTree.List(ObjectTree.List(body, 2)[1], 2);
+            await accounts.SaveSettingAsync(user, ObjectTree.Int32(args[0]), ObjectTree.Int32(args[1]), ct);
+            return responses.Respond(new object?[] { 0 });
         });
 
         // Shop with real money (TP packs at USD prices on the official server). Free server: nothing is sold, so
@@ -797,21 +868,7 @@ public static class ApiEndpoints
         Fixed("/noncombat_chara_skin/get_list", new object?[] { 0, Array.Empty<object?>() });
         Fixed("/skill/get_skill_list", new object?[] { 0, Array.Empty<object?>(), Array.Empty<object?>(), Array.Empty<object?>() });
 
-        foreach (var path in new[] { "/friend/accept_friend_request", "/friend/delete_friend", "/friend/update_favorite_status" })
-            Fixed(path, new object?[] { 0, 1, 0, Array.Empty<object?>() });
-        foreach (var path in new[] { "/friend/get_platform_friend", "/block/get_block_list", "/block/delete_block_user" })
-            Fixed(path, new object?[] { 0, 0, Array.Empty<object?>() });
-        Fixed("/friend_code/enter_friend_code", new object?[] { 0, string.Empty, Array.Empty<object?>() });
-
-        api.MapPost("/friend_code/create_friend_code", async (
-            HttpRequest request,
-            ApiResponseService responses,
-            RequestIdentityResolver identity,
-            CancellationToken ct) =>
-        {
-            var body = await MessagePackHttp.ReadAsync(request, ct);
-            return responses.Respond(new object?[] { 0, identity.ResolveUserId(body).ToString(), string.Empty, 0 });
-        });
+        Fixed("/friend/get_platform_friend", new object?[] { 0, 0, Array.Empty<object?>() });
 
         Fixed("/lootbox/get_transball_list", new object?[] { 0, Array.Empty<object?>() });
         Fixed("/lootbox/get_transball_probability", new object?[] { 0, string.Empty, Array.Empty<object?>(), Array.Empty<object?>() });

@@ -194,9 +194,6 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     [InlineData("regularly_run/regularly_maintenance_check", 1)]
     [InlineData("user/update_orientation_step", 1)]
     [InlineData("report/report", 1)]
-    [InlineData("block/add_block_user", 1)]
-    [InlineData("friend/send_friend_request", 1)]
-    [InlineData("friend/get_friend_list", 4)]
     [InlineData("commonpurchase/get_catalog", 2)]
     [InlineData("commonpurchase/get_fund_settlement_text", 2)]
     [InlineData("costume/get_list", 2)]
@@ -207,7 +204,6 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     [InlineData("commonpurchase/complete_purchase", 1)]
     [InlineData("commonpurchase/cancel_purchase", 1)]
     [InlineData("bnid_client/erase", 1)]
-    [InlineData("game_setting/update_user_setting", 1)]
     [InlineData("emotion/get_list", 2)]
     [InlineData("stamp/get_list", 2)]
     [InlineData("intro_demo/get_list", 2)]
@@ -215,14 +211,8 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
     [InlineData("vehicleskin/get_list", 2)]
     [InlineData("noncombat_chara_skin/get_list", 2)]
     [InlineData("skill/get_skill_list", 4)]
-    [InlineData("friend/accept_friend_request", 4)]
-    [InlineData("friend/delete_friend", 4)]
-    [InlineData("friend/update_favorite_status", 4)]
     [InlineData("friend/get_platform_friend", 3)]
-    [InlineData("block/get_block_list", 3)]
-    [InlineData("block/delete_block_user", 3)]
     [InlineData("friend_code/create_friend_code", 4)]
-    [InlineData("friend_code/enter_friend_code", 3)]
     [InlineData("lootbox/get_transball_list", 2)]
     [InlineData("lootbox/get_transball_probability", 4)]
     [InlineData("lootbox/run_transball", 5)]
@@ -775,6 +765,115 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         using var statusReply = await Post("/dbtb-prd/025348/api/patroller/get_status", AuthenticatedBody(token));
         var part1 = ObjectTree.List(ObjectTree.List(ObjectTree.List(await ReadResponse(statusReply))[1])[1]);
         Assert.Equal(50, ObjectTree.Int64(part1[2]));
+    }
+
+    [Fact]
+    public async Task AcceptedFriendRequestPutsBothPlayersOnEachOthersList()
+    {
+        const long alice = 76561198000000101, bob = 76561198000000102;
+        var aliceToken = await Authenticate(alice, alice);
+        var bobToken = await Authenticate(bob, bob);
+        await Call(aliceToken, "user/create_user_info", "Alice", 0);
+        await Call(bobToken, "user/create_user_info", "Bob", 0);
+
+        Assert.Equal(0, ObjectTree.Int32((await Call(aliceToken, "friend/send_friend_request", bob.ToString()))[0]));
+
+        var requests = await Call(bobToken, "friend/get_friend_list", 2, 100, 0);
+        var request = ObjectTree.List(ObjectTree.List(requests[3]).Single());
+        Assert.Equal(9, request.Count);
+        Assert.Equal(alice.ToString(), ObjectTree.Text(request[0]));
+        Assert.Equal("Alice", ObjectTree.Text(request[1]));
+        Assert.Equal(3, ObjectTree.Int32(request[2]));
+        Assert.True(ulong.TryParse(ObjectTree.Text(request[3]), out _));
+
+        var accepted = await Call(bobToken, "friend/accept_friend_request", alice.ToString(), 1, 100, 0);
+        Assert.Equal(1, ObjectTree.Int32(accepted[1]));
+        Assert.Equal(alice.ToString(), ObjectTree.Text(ObjectTree.List(ObjectTree.List(accepted[3]).Single())[0]));
+        Assert.Empty(ObjectTree.List((await Call(bobToken, "friend/get_friend_list", 2, 100, 0))[3]));
+
+        var aliceFriends = await Call(aliceToken, "friend/get_friend_list", 1, 100, 0);
+        var friend = ObjectTree.List(ObjectTree.List(aliceFriends[3]).Single());
+        Assert.Equal("Bob", ObjectTree.Text(friend[1]));
+        Assert.Equal(0, ObjectTree.Int32(friend[8]));
+
+        var favorite = await Call(aliceToken, "friend/update_favorite_status",
+            new object?[] { new object?[] { bob.ToString(), 1 } }, 1, 100, 0);
+        Assert.Equal(1, ObjectTree.Int32(ObjectTree.List(ObjectTree.List(favorite[3]).Single())[8]));
+
+        var deleted = await Call(aliceToken, "friend/delete_friend", bob.ToString(), 1, 100, 0);
+        Assert.Equal(0, ObjectTree.Int32(deleted[1]));
+        Assert.Empty(ObjectTree.List((await Call(bobToken, "friend/get_friend_list", 1, 100, 0))[3]));
+    }
+
+    [Fact]
+    public async Task BlockingSomeoneDropsTheFriendshipAndStopsTheirRequests()
+    {
+        const long carol = 76561198000000103, dave = 76561198000000104;
+        var carolToken = await Authenticate(carol, carol);
+        var daveToken = await Authenticate(dave, dave);
+        await Call(daveToken, "friend/send_friend_request", carol.ToString());
+        await Call(carolToken, "friend/accept_friend_request", dave.ToString(), 1, 100, 0);
+
+        Assert.Equal(0, ObjectTree.Int32((await Call(carolToken, "block/add_block_user", (object)new object?[] { dave.ToString() }))[0]));
+        Assert.Empty(ObjectTree.List((await Call(daveToken, "friend/get_friend_list", 1, 100, 0))[3]));
+
+        var blocked = await Call(carolToken, "block/get_block_list", 100, 0);
+        Assert.Equal(1, ObjectTree.Int32(blocked[1]));
+        var entry = ObjectTree.List(ObjectTree.List(blocked[2]).Single());
+        Assert.Equal(5, entry.Count);
+        Assert.Equal(dave.ToString(), ObjectTree.Text(entry[0]));
+
+        await Call(daveToken, "friend/send_friend_request", carol.ToString());
+        Assert.Empty(ObjectTree.List((await Call(carolToken, "friend/get_friend_list", 2, 100, 0))[3]));
+
+        var unblocked = await Call(carolToken, "block/delete_block_user", dave.ToString(), 100, 0);
+        Assert.Equal(0, ObjectTree.Int32(unblocked[1]));
+        Assert.Empty(ObjectTree.List(unblocked[2]));
+    }
+
+    [Fact]
+    public async Task FriendCodeStaysTheSameAndCanOnlyBeEnteredOnceByOthers()
+    {
+        const long erin = 76561198000000105, frank = 76561198000000106;
+        var erinToken = await Authenticate(erin, erin);
+        var frankToken = await Authenticate(frank, frank);
+
+        var code = ObjectTree.Text((await Call(erinToken, "friend_code/create_friend_code"))[1]);
+        Assert.Equal(code, ObjectTree.Text((await Call(erinToken, "friend_code/create_friend_code"))[1]));
+
+        Assert.NotEqual(0, ObjectTree.Int32((await Call(erinToken, "friend_code/enter_friend_code", code))[0]));
+        Assert.NotEqual(0, ObjectTree.Int32((await Call(frankToken, "friend_code/enter_friend_code", "NOPE1234"))[0]));
+
+        var entered = await Call(frankToken, "friend_code/enter_friend_code", code.ToLowerInvariant());
+        Assert.Equal(3, entered.Count);
+        Assert.Equal(0, ObjectTree.Int32(entered[0]));
+        Assert.NotEqual(0, ObjectTree.Int32((await Call(frankToken, "friend_code/enter_friend_code", code))[0]));
+
+        Assert.Equal(1, ObjectTree.Int32((await Call(erinToken, "friend_code/create_friend_code"))[3]));
+        var request = ObjectTree.List(ObjectTree.List((await Call(erinToken, "friend/get_friend_list", 2, 100, 0))[3]).Single());
+        Assert.Equal(frank.ToString(), ObjectTree.Text(request[0]));
+    }
+
+    [Fact]
+    public async Task UserSettingIsSavedOnTheAccount()
+    {
+        const long player = 76561198000000107;
+        var token = await Authenticate(player, player);
+        await Call(token, "game_setting/update_user_setting", 2, 1);
+        await Call(token, "game_setting/update_user_setting", 2, 0);
+        await Call(token, "game_setting/update_user_setting", 5, 3);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<BreakerServer.Data.BreakerDbContext>();
+        Assert.Equal("{\"2\":0,\"5\":3}", db.PatrollerUsers.Single(x => x.UserId == player).SettingsJson);
+    }
+
+    private async Task<List<object?>> Call(string token, string path, params object?[] args)
+    {
+        using var response = await Post("/dbtb-prd/025348/api/" + path,
+            new object?[] { new Dictionary<string, object?> { ["userId"] = token }, args });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return ObjectTree.List(ObjectTree.List(await ReadResponse(response))[1]);
     }
 
     private async Task<string> Authenticate(long numericId, long ticketUserId, HttpClient? client = null)

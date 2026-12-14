@@ -142,6 +142,15 @@ public sealed class PlayerSaveTests(ImportApiFactory factory) : IClassFixture<Im
         Assert.Equal(string.Empty, user.StatusJson);
         Assert.Equal(string.Empty, user.ItemsJson);
         Assert.Equal(string.Empty, user.ImportedFrom);
+        Assert.Equal(string.Empty, user.Name);
+
+        db.Friendships.Add(new Friendship { UserId = 7, FriendId = 8, Favorite = true });
+        db.FriendRequests.Add(new FriendRequest { FromUserId = 8, ToUserId = 7, SentAt = DateTime.UtcNow });
+        db.BlockedUsers.Add(new BlockedUser { UserId = 7, BlockedId = 9 });
+        db.FriendCodes.Add(new FriendCode { Code = "ABCDEFGH", UserId = 7 });
+        db.SaveChanges();
+        Assert.True(db.Friendships.Single().Favorite);
+        Assert.Equal(7, db.FriendCodes.Single(x => x.Code == "ABCDEFGH").UserId);
     }
 
     private static int[] Ints(object? value) => ObjectTree.List(value).Select(v => ObjectTree.Int32(v)).ToArray();

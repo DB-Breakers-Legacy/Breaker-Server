@@ -56,6 +56,7 @@ builder.Services.AddSingleton<IHostedService>(services => new DiarkisUdpService(
 builder.Services.AddHostedService<StunUdpService>();
 builder.Services.AddScoped<ApiResponseService>();
 builder.Services.AddScoped<AccountService>();
+builder.Services.AddScoped<FriendService>();
 builder.Services.AddScoped<OfficialSaveImporter>();
 builder.Services.AddScoped<UserAuthService>();
 builder.Services.AddScoped<RequestIdentityResolver>();

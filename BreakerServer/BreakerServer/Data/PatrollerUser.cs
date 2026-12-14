@@ -17,4 +17,13 @@ public sealed class PatrollerUser
 
     // Official save imported into this account ("" = none): file name and import time, for the server owner.
     public string ImportedFrom { get; set; } = string.Empty;
+
+    // name they typed in user/create_user_info, this is what there friends see
+    public string Name { get; set; } = string.Empty;
+
+    // game_setting/update_user_setting values, setting number -> value. "" means nothing set yet
+    public string SettingsJson { get; set; } = string.Empty;
+
+    // friend code they entered, you only get one. "" means none yet
+    public string EnteredFriendCode { get; set; } = string.Empty;
 }

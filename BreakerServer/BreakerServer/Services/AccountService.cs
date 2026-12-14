@@ -1,5 +1,6 @@
 using BreakerServer.Data;
 using BreakerServer.Infrastructure;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 
 namespace BreakerServer.Services;
@@ -102,6 +103,22 @@ public sealed class AccountService(BreakerDbContext db, StarterDataStore starter
     public async Task SaveCharactersAsync(PatrollerUser user, object? data, CancellationToken ct)
     {
         user.UserCharactersJson = ObjectTree.ToJson(data);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveNameAsync(PatrollerUser user, string name, CancellationToken ct)
+    {
+        user.Name = name;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveSettingAsync(PatrollerUser user, int setting, int value, CancellationToken ct)
+    {
+        var settings = string.IsNullOrEmpty(user.SettingsJson)
+            ? new Dictionary<string, int>()
+            : JsonSerializer.Deserialize<Dictionary<string, int>>(user.SettingsJson)!;
+        settings[setting.ToString()] = value;
+        user.SettingsJson = JsonSerializer.Serialize(settings);
         await db.SaveChangesAsync(ct);
     }
 
