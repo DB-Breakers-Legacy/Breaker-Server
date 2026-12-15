@@ -143,6 +143,8 @@ public sealed class PlayerSaveTests(ImportApiFactory factory) : IClassFixture<Im
         Assert.Equal(string.Empty, user.ItemsJson);
         Assert.Equal(string.Empty, user.ImportedFrom);
         Assert.Equal(string.Empty, user.Name);
+        Assert.Equal(string.Empty, user.PlatformName);
+        Assert.Equal(string.Empty, user.Avatar);
 
         db.Friendships.Add(new Friendship { UserId = 7, FriendId = 8, Favorite = true });
         db.FriendRequests.Add(new FriendRequest { FromUserId = 8, ToUserId = 7, SentAt = DateTime.UtcNow });

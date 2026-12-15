@@ -8,7 +8,7 @@ namespace BreakerServer.Data;
 public static class DatabaseUpgrade
 {
     private static readonly string[] PlayerTextColumns =
-        ["StatusJson", "ItemsJson", "ImportedFrom", "Name", "SettingsJson", "EnteredFriendCode"];
+        ["StatusJson", "ItemsJson", "ImportedFrom", "Name", "SettingsJson", "EnteredFriendCode", "PlatformName", "Avatar"];
 
     private static readonly string[] SocialTables =
     [

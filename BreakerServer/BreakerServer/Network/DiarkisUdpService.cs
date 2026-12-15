@@ -40,7 +40,8 @@ public sealed class DiarkisUdpService(
     SessionKeyRegistry? sessionKeys = null,
     TimeSpan? retransmitInterval = null,
     MatchmakingCoordinator? coordinator = null,
-    ConnectionRoomCoordinator? connectionRooms = null) : BackgroundService
+    ConnectionRoomCoordinator? connectionRooms = null,
+    PlayerPresence? presence = null) : BackgroundService
 {
     private const int SidLength = 16;
     private const int MaxSeenSequences = 4096;
@@ -123,7 +124,10 @@ public sealed class DiarkisUdpService(
     private readonly string _name = sessionListener ? "session" : "matching";
     private readonly Dictionary<string, Session> _sessions = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private readonly PlayerPresence _presence = presence ?? new();
     private UdpClient? _udp;
+
+    private string PresenceKey(Session session) => $"{_name}:{session.Sid}";
 
     private string MatchingAddress => $"{_options.UdpHost}:{_options.UdpPort}";
     private string SessionAddress => $"{_options.UdpHost}:{_options.UdpSessionPort}";
@@ -235,6 +239,8 @@ public sealed class DiarkisUdpService(
 
                 var opened = new Session(sid, keys, remote) { BoundUser = sessionKeys.BoundUser(sid) };
                 _sessions[sid] = opened;
+                if (opened.BoundUser is { } bound)
+                    _presence.Open(PresenceKey(opened), bound);
                 logger.LogInformation("Diarkis {Listener} session open sid={Sid} from={Remote} bound={Bound}", _name, sid, remote,
                     opened.BoundUser is null ? "no" : SensitiveLog.Id(opened.BoundUser));
             }
@@ -289,6 +295,7 @@ public sealed class DiarkisUdpService(
         {
             if (!_sessions.Remove(sid, out session))
                 return;
+            _presence.Close(PresenceKey(session));
             notices = RemoveUserIfLastSession(session);
             LeaveConnectionRoomIfLastSession(session);
         }
@@ -963,7 +970,7 @@ public sealed class DiarkisUdpService(
                 results.Add(new JsonObject
                 {
                     ["userId"] = id,
-                    ["userStatus"] = _sessions.Values.Any(s => s.UserId == id || s.BoundUser == id) ? 1 : 0
+                    ["userStatus"] = _presence.IsOnline(id) ? 1 : 0
                 });
         }
 
@@ -1085,6 +1092,7 @@ public sealed class DiarkisUdpService(
         if (!ClaimsOwnUser(session, msg.UserId, msg.Id))
             return;
         session.UserId = msg.UserId;
+        _presence.Open(PresenceKey(session), msg.UserId);
         session.Platform = 3;
         session.LastCasualRequest = msg;
         session.LastCasualVersion = version;
@@ -1198,6 +1206,7 @@ public sealed class DiarkisUdpService(
         if (!ClaimsOwnUser(session, msg.UserId, msg.Id))
             return;
         session.UserId = msg.UserId;
+        _presence.Open(PresenceKey(session), msg.UserId);
         session.Platform = 3;
         session.LastConnectionRequest = msg;
         session.LastConnectionVersion = version;
@@ -1407,6 +1416,7 @@ public sealed class DiarkisUdpService(
                     if (now - session.LastSeen > IdleTimeout)
                     {
                         _sessions.Remove(sid);
+                        _presence.Close(PresenceKey(session));
                         notices.AddRange(RemoveUserIfLastSession(session));
                         LeaveConnectionRoomIfLastSession(session);
                         logger.LogInformation("Diarkis {Listener} session timed out sid={Sid}", _name, sid);

@@ -773,21 +773,29 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         const long alice = 76561198000000101, bob = 76561198000000102;
         var aliceToken = await Authenticate(alice, alice);
         var bobToken = await Authenticate(bob, bob);
-        await Call(aliceToken, "user/create_user_info", "Alice", 0);
-        await Call(bobToken, "user/create_user_info", "Bob", 0);
+        Assert.Equal(new object?[] { 0, "US", 0 },
+            (await Call(aliceToken, "user/create_user_info", "US", "en", alice.ToString())).Select(x => x is string ? x : (object)ObjectTree.Int32(x)));
+        await Call(aliceToken, "patroller/get_status", "Alice", "alice_steam");
+        await Call(bobToken, "patroller/get_status", "Bob", "bob_steam");
+        await Call(aliceToken, "user/update_avatar", "ABCD01");
 
         Assert.Equal(0, ObjectTree.Int32((await Call(aliceToken, "friend/send_friend_request", bob.ToString()))[0]));
 
         var requests = await Call(bobToken, "friend/get_friend_list", 2, 100, 0);
+        Assert.Equal(2, ObjectTree.Int32(requests[1]));
+        Assert.Equal(1, ObjectTree.Int32(requests[2]));
         var request = ObjectTree.List(ObjectTree.List(requests[3]).Single());
         Assert.Equal(9, request.Count);
         Assert.Equal(alice.ToString(), ObjectTree.Text(request[0]));
         Assert.Equal("Alice", ObjectTree.Text(request[1]));
         Assert.Equal(3, ObjectTree.Int32(request[2]));
         Assert.True(ulong.TryParse(ObjectTree.Text(request[3]), out _));
+        Assert.Equal("alice_steam", ObjectTree.Text(request[4]));
+        Assert.Equal("ABCD01", ObjectTree.Text(request[7]));
 
         var accepted = await Call(bobToken, "friend/accept_friend_request", alice.ToString(), 1, 100, 0);
         Assert.Equal(1, ObjectTree.Int32(accepted[1]));
+        Assert.Equal(1, ObjectTree.Int32(accepted[2]));
         Assert.Equal(alice.ToString(), ObjectTree.Text(ObjectTree.List(ObjectTree.List(accepted[3]).Single())[0]));
         Assert.Empty(ObjectTree.List((await Call(bobToken, "friend/get_friend_list", 2, 100, 0))[3]));
 
@@ -801,12 +809,12 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         Assert.Equal(1, ObjectTree.Int32(ObjectTree.List(ObjectTree.List(favorite[3]).Single())[8]));
 
         var deleted = await Call(aliceToken, "friend/delete_friend", bob.ToString(), 1, 100, 0);
-        Assert.Equal(0, ObjectTree.Int32(deleted[1]));
+        Assert.Equal(0, ObjectTree.Int32(deleted[2]));
         Assert.Empty(ObjectTree.List((await Call(bobToken, "friend/get_friend_list", 1, 100, 0))[3]));
     }
 
     [Fact]
-    public async Task BlockingSomeoneDropsTheFriendshipAndStopsTheirRequests()
+    public async Task BlockingSomeoneDropsTheFriendshipAndHidesTheirRequestUntilUnblocked()
     {
         const long carol = 76561198000000103, dave = 76561198000000104;
         var carolToken = await Authenticate(carol, carol);
@@ -829,6 +837,13 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         var unblocked = await Call(carolToken, "block/delete_block_user", dave.ToString(), 100, 0);
         Assert.Equal(0, ObjectTree.Int32(unblocked[1]));
         Assert.Empty(ObjectTree.List(unblocked[2]));
+
+        await Call(daveToken, "friend/send_friend_request", carol.ToString());
+        await Call(carolToken, "block/add_block_user", (object)new object?[] { dave.ToString() });
+        Assert.Empty(ObjectTree.List((await Call(carolToken, "friend/get_friend_list", 2, 100, 0))[3]));
+        await Call(carolToken, "block/delete_block_user", dave.ToString(), 100, 0);
+        var request = ObjectTree.List(ObjectTree.List((await Call(carolToken, "friend/get_friend_list", 2, 100, 0))[3]).Single());
+        Assert.Equal(dave.ToString(), ObjectTree.Text(request[0]));
     }
 
     [Fact]
@@ -852,6 +867,31 @@ public sealed class ApiIntegrationTests : IClassFixture<BreakerApiFactory>
         Assert.Equal(1, ObjectTree.Int32((await Call(erinToken, "friend_code/create_friend_code"))[3]));
         var request = ObjectTree.List(ObjectTree.List((await Call(erinToken, "friend/get_friend_list", 2, 100, 0))[3]).Single());
         Assert.Equal(frank.ToString(), ObjectTree.Text(request[0]));
+    }
+
+    [Fact]
+    public async Task FriendsWithAnOpenDiarkisSessionShowOnlineAndComeFirst()
+    {
+        const long gina = 76561198000000108, hank = 76561198000000109, ivy = 76561198000000110;
+        var ginaToken = await Authenticate(gina, gina);
+        var hankToken = await Authenticate(hank, hank);
+        var ivyToken = await Authenticate(ivy, ivy);
+        foreach (var (token, id) in new[] { (hankToken, hank), (ivyToken, ivy) })
+        {
+            await Call(token, "friend/send_friend_request", gina.ToString());
+            await Call(ginaToken, "friend/accept_friend_request", id.ToString(), 1, 100, 0);
+        }
+
+        var presence = _factory.Services.GetRequiredService<BreakerServer.Services.PlayerPresence>();
+        presence.Open("matching:test-ivy", ivyToken);
+        var friends = ObjectTree.List((await Call(ginaToken, "friend/get_friend_list", 1, 100, 0))[3])
+            .Select(x => ObjectTree.List(x)).ToList();
+        Assert.Equal([ivy.ToString(), hank.ToString()], friends.Select(x => ObjectTree.Text(x[0])));
+        Assert.Equal([1, 0], friends.Select(x => ObjectTree.Int32(x[5])));
+
+        presence.Close("matching:test-ivy");
+        var after = ObjectTree.List((await Call(ginaToken, "friend/get_friend_list", 1, 100, 0))[3]);
+        Assert.All(after, x => Assert.Equal(0, ObjectTree.Int32(ObjectTree.List(x)[5])));
     }
 
     [Fact]

@@ -70,6 +70,9 @@ public static class ApiEndpoints
         {
             var body = await MessagePackHttp.ReadAsync(request, ct);
             var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+            var args = ObjectTree.List(ObjectTree.List(body, 2)[1]);
+            if (args.Count >= 2)
+                await accounts.SaveNamesAsync(user, ObjectTree.Text(args[0]), ObjectTree.Text(args[1]), ct);
             return responses.Respond(accounts.Status(user));
         });
 
@@ -94,7 +97,6 @@ public static class ApiEndpoints
         Static("/regularly_run/get_emergency_message", "getEmergencyMessage");
         Static("/lootbox/ticket_master_list", "ticketMasterList");
         Static("/leaderboard/get_leaderboard_model", "getLeaderboardModel");
-        Static("/user/update_avatar", "updateAvatar");
         Static("/battle/waittime_preview", "waittimePreview");
         Static("/battle/pre_matching_connection", "preMatchingConnection");
         Static("/battle/save_matching_cache", "saveMatchingCache");
@@ -143,15 +145,25 @@ public static class ApiEndpoints
         api.MapPost("/user/create_user_info", async (
             HttpRequest request,
             ApiResponseService responses,
+            CancellationToken ct) =>
+        {
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            var country = ObjectTree.List(ObjectTree.List(body, 2)[1], 1)[0];
+            return responses.Respond(new object?[] { 0, country, 0 });
+        });
+
+        api.MapPost("/user/update_avatar", async (
+            HttpRequest request,
+            ApiResponseService responses,
+            ResponseCatalog catalog,
             RequestIdentityResolver identity,
             AccountService accounts,
             CancellationToken ct) =>
         {
-            var raw = await MessagePackHttp.ReadAsync(request, ct);
-            var body = ObjectTree.List(raw, 2);
-            var name = ObjectTree.Text(ObjectTree.List(body[1], 1)[0]);
-            await accounts.SaveNameAsync(await accounts.GetAsync(identity.ResolveUserId(raw), ct), name, ct);
-            return responses.Respond(new object?[] { 0, name, 0 });
+            var body = await MessagePackHttp.ReadAsync(request, ct);
+            var user = await accounts.GetAsync(identity.ResolveUserId(body), ct);
+            await accounts.SaveAvatarAsync(user, ObjectTree.Text(ObjectTree.List(ObjectTree.List(body, 2)[1], 1)[0]), ct);
+            return responses.Respond(catalog.Get("updateAvatar"));
         });
 
         api.MapPost("/adjustment_data_manage/read", (

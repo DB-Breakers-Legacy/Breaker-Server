@@ -106,9 +106,17 @@ public sealed class AccountService(BreakerDbContext db, StarterDataStore starter
         await db.SaveChangesAsync(ct);
     }
 
-    public async Task SaveNameAsync(PatrollerUser user, string name, CancellationToken ct)
+    public async Task SaveNamesAsync(PatrollerUser user, string name, string platformName, CancellationToken ct)
     {
+        if (user.Name == name && user.PlatformName == platformName) return;
         user.Name = name;
+        user.PlatformName = platformName;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveAvatarAsync(PatrollerUser user, string avatar, CancellationToken ct)
+    {
+        user.Avatar = avatar;
         await db.SaveChangesAsync(ct);
     }
 

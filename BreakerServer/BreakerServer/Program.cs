@@ -39,6 +39,7 @@ builder.Services.AddSingleton<MatchmakingCoordinator>();
 builder.Services.AddSingleton<ConnectionRoomCoordinator>();
 builder.Services.AddSingleton<AuthSessionRegistry>();
 builder.Services.AddSingleton<AccountTokenService>();
+builder.Services.AddSingleton<PlayerPresence>();
 // Two listeners of the same class: AddHostedService would keep only the first registration
 // (it de-duplicates by implementation type), so the session listener on UdpSessionPort never started.
 builder.Services.AddSingleton<IHostedService>(services => new DiarkisUdpService(
@@ -46,13 +47,15 @@ builder.Services.AddSingleton<IHostedService>(services => new DiarkisUdpService(
     services.GetRequiredService<ILogger<DiarkisUdpService>>(),
     sessionListener: false,
     sessionKeys: services.GetRequiredService<SessionKeyRegistry>(),
-    coordinator: services.GetRequiredService<MatchmakingCoordinator>()));
+    coordinator: services.GetRequiredService<MatchmakingCoordinator>(),
+    presence: services.GetRequiredService<PlayerPresence>()));
 builder.Services.AddSingleton<IHostedService>(services => new DiarkisUdpService(
     services.GetRequiredService<IOptions<BreakerOptions>>(),
     services.GetRequiredService<ILogger<DiarkisUdpService>>(),
     sessionListener: true,
     sessionKeys: services.GetRequiredService<SessionKeyRegistry>(),
-    connectionRooms: services.GetRequiredService<ConnectionRoomCoordinator>()));
+    connectionRooms: services.GetRequiredService<ConnectionRoomCoordinator>(),
+    presence: services.GetRequiredService<PlayerPresence>()));
 builder.Services.AddHostedService<StunUdpService>();
 builder.Services.AddScoped<ApiResponseService>();
 builder.Services.AddScoped<AccountService>();

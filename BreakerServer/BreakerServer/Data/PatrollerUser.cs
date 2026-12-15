@@ -18,8 +18,10 @@ public sealed class PatrollerUser
     // Official save imported into this account ("" = none): file name and import time, for the server owner.
     public string ImportedFrom { get; set; } = string.Empty;
 
-    // name they typed in user/create_user_info, this is what there friends see
+    // in game name and steam name, the game sends both with every patroller/get_status
     public string Name { get; set; } = string.Empty;
+    public string PlatformName { get; set; } = string.Empty;
+    public string Avatar { get; set; } = string.Empty;
 
     // game_setting/update_user_setting values, setting number -> value. "" means nothing set yet
     public string SettingsJson { get; set; } = string.Empty;
