@@ -327,6 +327,36 @@ public sealed class ConnectionRoomCoordinatorTests
         });
     }
 
+    [Fact]
+    public void StartP2PSync_IsSentAgainWhenALeftOutMemberGetsItsAddress()
+    {
+        var (rooms, a, b) = TwoMemberRoom();
+        Assert.Empty(rooms.SetEndpoints(a, "100.64.0.1:50001", []));
+        rooms.HandleRoomCommand(b, Envelope(127, [0], version: 1));
+
+        var resent = rooms.SetEndpoints(b, "100.64.0.2:50002", []);
+
+        Assert.Equal([a, b], resent.Select(x => x.TargetUserId).ToArray());
+        Assert.All(resent, x => Assert.Equal([a, b], ReadP2PSync(x.Plaintext).Peers.Select(p => p.Id).ToArray()));
+        Assert.Empty(rooms.SetEndpoints(b, "100.64.0.2:50002", []));
+    }
+
+    [Fact]
+    public void LateJoinerGetsTheSdpOfEveryOtherMemberNotJustTheHost()
+    {
+        var (rooms, group, host, x, y) = ThreeMemberRoom();
+        rooms.Handle(Attach(host, group.BattleRoomId));
+        rooms.Handle(Sdp(host, "{\"h\":1}"));
+        rooms.Handle(Join(x, group.ConnectionRoomId));
+        rooms.Handle(Sdp(x, "{\"x\":1}"));
+
+        var last = rooms.Handle(Join(y, group.ConnectionRoomId));
+
+        Assert.Equal([(y, 23001U), (y, 22104U), (y, 22104U), (host, 22100U), (x, 22100U), (y, 22100U)], Pairs(last));
+        Assert.Equal([host, x], last.Where(m => m.SubId == 22104).Select(m => Json(m, "userId")!).ToArray());
+        Assert.Equal("{\"x\":1}", Json(last[2], "sdpData"));
+    }
+
     /// <summary>103 is RoomBroadcast (client name table FUN_140da1470; decomp diarkis_room_commands.md row 0x67):
     /// body = [reliable][room id ASCII, no length prefix][message]. No response; every OTHER member gets the 103 push
     /// (version 1, status 0xFF, the sender's reliable flag) with a bytes list of one item = the message.</summary>

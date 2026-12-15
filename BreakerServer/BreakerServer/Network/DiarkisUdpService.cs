@@ -551,8 +551,8 @@ public sealed class DiarkisUdpService(
             }
         }
         // The connection room (players mode) gets the addresses for the 127 push; no-op for a user in no room.
-        if (sessionListener && session.UserId is { } userId)
-            connectionRooms?.SetEndpoints(userId, serverSeen, session.ClientLocalAddresses);
+        if (sessionListener && session.UserId is { } userId && connectionRooms is not null)
+            await SendRoomCommandsAsync(udp, connectionRooms.SetEndpoints(userId, serverSeen, session.ClientLocalAddresses), ct);
 
         // The 8 time bytes go back as received (the client reads them high byte first and only derives its own
         // delay figure from them); a shorter heartbeat is zero-padded, as the client needs at least 9 bytes.
@@ -1224,11 +1224,12 @@ public sealed class DiarkisUdpService(
 
         CaptureCommand(command, version, plaintext);
         IReadOnlyList<OutgoingCsms> messages;
+        IReadOnlyList<OutgoingRoomCommand> resync;
         try
         {
             messages = connectionRooms.Handle(new CsmsPacket(msg.UserId, 3, (uint)msg.Id, "025348", msg.Data, false));
             // The addresses from this session's heartbeats (it usually precedes the attach), for the 127 push.
-            connectionRooms.SetEndpoints(msg.UserId, session.ServerSeenAddress, session.ClientLocalAddresses);
+            resync = connectionRooms.SetEndpoints(msg.UserId, session.ServerSeenAddress, session.ClientLocalAddresses);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1241,6 +1242,7 @@ public sealed class DiarkisUdpService(
         }
 
         await SendConnectionAsync(udp, messages, ct);
+        await SendRoomCommandsAsync(udp, resync, ct);
     }
 
     // The 22xxx twin of TrySendCasualAsync: frames each message with its target's latest 22xxx request header
@@ -1297,17 +1299,7 @@ public sealed class DiarkisUdpService(
         {
             // The coordinator reads the decrypted command body.
             var request = new CommandEnvelope(version, command, null, plaintext.Length, plaintext, 0);
-            foreach (var message in connectionRooms!.HandleRoomCommand(session.UserId ?? string.Empty, request))
-            {
-                foreach (var target in SessionsOf(message.TargetUserId))
-                {
-                    var envelope = DiarkisPacketFactory.BuildEnvelope(message.Command, message.Version, message.Status, message.Plaintext, target.Keys);
-                    if (message.Reliable)
-                        await SendBodyAsync(udp, target, envelope, ct);
-                    else
-                        await SendEnvelopeAsync(udp, target, envelope, DiarkisDatagramType.Unreliable, ct);
-                }
-            }
+            await SendRoomCommandsAsync(udp, connectionRooms!.HandleRoomCommand(session.UserId ?? string.Empty, request), ct);
         }
         catch (InvalidDataException ex)
         {
@@ -1316,6 +1308,21 @@ public sealed class DiarkisUdpService(
             CaptureCommand(command, version, plaintext);
             logger.LogWarning("Diarkis {Listener} session-room cmd={Command} plaintext ({Length} bytes): {Hex}",
                 _name, command, plaintext.Length, SensitiveLog.Hex(plaintext));
+        }
+    }
+
+    private async Task SendRoomCommandsAsync(UdpClient udp, IReadOnlyList<OutgoingRoomCommand> messages, CancellationToken ct)
+    {
+        foreach (var message in messages)
+        {
+            foreach (var target in SessionsOf(message.TargetUserId))
+            {
+                var envelope = DiarkisPacketFactory.BuildEnvelope(message.Command, message.Version, message.Status, message.Plaintext, target.Keys);
+                if (message.Reliable)
+                    await SendBodyAsync(udp, target, envelope, ct);
+                else
+                    await SendEnvelopeAsync(udp, target, envelope, DiarkisDatagramType.Unreliable, ct);
+            }
         }
     }
 

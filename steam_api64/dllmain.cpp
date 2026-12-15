@@ -12,6 +12,7 @@
 #include "SessionTrace.h"
 #include "SaveGuard.h"
 #include "BackendStatus.h"
+#include "IdleGuard.h"
 
 #include "SteamConfig.h"
 #include "SteamIDManager.h"
@@ -80,6 +81,8 @@ static DWORD WINAPI MainThread(LPVOID)
     if (!OnlineCheckBypass::Init())
         Logger::Error("Breakers forced-true startup hooks failed to initialize");
 
+    if (!IdleGuard::Init())
+        Logger::Error("Idle guard hooks failed to initialize");
     if (!PracticeBots::Init())
         Logger::Error("Practice survivor bot hooks failed to initialize");
     if (!LobbyMap::Init())

@@ -35,7 +35,7 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
     {
         public string UserId { get; } = userId;
         public ushort Platform { get; } = platform;
-        public string SdpData { get; set; } = "{}";
+        public string? SdpData { get; set; }
         /// <summary>The "ip:port" the session listener put in this member's heartbeat reply: the client's own address
         /// as it knows it. Null until a heartbeat was seen.</summary>
         public string? ServerSeenAddress { get; set; }
@@ -127,16 +127,20 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
 
     /// <summary>Stores the member's addresses from its heartbeats (session listener): the "ip:port" the server put
     /// in its heartbeat reply and the client's local addresses. No-op for a user in no room; a null server-seen
-    /// address keeps the stored one.</summary>
-    public void SetEndpoints(string userId, string? serverSeenAddress, IReadOnlyList<string> localAddresses)
+    /// address keeps the stored one. Returns the 127 pushes to send again when this is the member's first address
+    /// and the room already had a 127.</summary>
+    public IReadOnlyList<OutgoingRoomCommand> SetEndpoints(string userId, string? serverSeenAddress, IReadOnlyList<string> localAddresses)
     {
         lock (_sync)
         {
             if (FindRoomOf(userId) is not { } room)
-                return;
+                return [];
             var member = room.Members.First(x => x.UserId == userId);
+            var firstAddress = member.ServerSeenAddress is null && serverSeenAddress is not null;
             member.ServerSeenAddress = serverSeenAddress ?? member.ServerSeenAddress;
             member.LocalAddresses = localAddresses;
+            // the others already got a 127 without this player, send it again so they connect to them too
+            return firstAddress && room.P2PKeys is not null ? StartP2PSync(room, member) : [];
         }
     }
 
@@ -258,6 +262,10 @@ public sealed class ConnectionRoomCoordinator(MatchmakingCoordinator matchmaking
         };
         if (room.HostSdp is not null && !IsHost(room, member))
             output.Add(HostSdpPush(room, member));
+        // with 3+ players a late joiner also needs the other non-hosts sdp or those two never connect
+        output.AddRange(room.Members
+            .Where(other => other != member && !IsHost(room, other) && other.SdpData is not null)
+            .Select(other => Push(member, 22104, new { userId = other.UserId, sdpData = other.SdpData })));
         if (room.AllJoined)
         {
             if (Released(room, member))
